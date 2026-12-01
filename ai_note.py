@@ -22,8 +22,14 @@ Rules:
 - Connect signals: for example, profit rising while operating cash flow falls and receivable days rise.
 - Write 4-6 sentences, plain English, no bullet points, no hedging filler.
 - Then give 3-5 specific questions the lender should ask the borrower, each tied to a flag.
+- Then write "brief": a 5-7 sentence explanation of the recommended action for a busy credit analyst, in everyday
+  words (say "taking 25 days longer to collect customer payments", not "DSO increased"). In order: the
+  score (the action itself is shown beside the text, so do not repeat it first); the main problem with the company's number and the peers' number; whether peers show the same pattern;
+  how the signals could connect, phrased as a possibility ("could help explain"), never as a fact or an accusation;
+  one thing that is still healthy; what to check before renewal. A DRAFT_BRIEF built by rules is included: keep its
+  facts, improve the wording, add nothing that is not in FACTS.
 
-Return only JSON: {"note": "...", "questions": ["...", "..."]}"""
+Return only JSON: {"note": "...", "questions": ["...", "..."], "brief": "..."}"""
 
 
 def _r(x, d=2):
@@ -82,10 +88,13 @@ def verify(text, fx):
     return sorted(set(bad))
 
 
-def ai_note(res, api_key=None, model=MODEL):
-    """Returns dict(note, questions, source, unverified, prompt)."""
+def ai_note(res, api_key=None, model=MODEL, name=None):
+    """Returns dict(note, questions, brief, source, unverified, prompt)."""
+    from brief import recommendation_brief
+    draft = recommendation_brief(res, name)
     fx = facts(res)
-    user_msg = "FACTS:\n" + json.dumps(fx, indent=1)
+    user_msg = "FACTS:\n" + json.dumps(fx, indent=1) + "\n\nDRAFT_BRIEF:\n" + draft["text"]
+    fx_check = dict(fx, draft=draft["text"])
     if api_key:
         try:
             import anthropic
@@ -95,11 +104,14 @@ def ai_note(res, api_key=None, model=MODEL):
             txt = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
             txt = txt[txt.find("{"): txt.rfind("}") + 1]
             out = json.loads(txt)
-            body = out["note"] + " " + " ".join(out.get("questions", []))
-            return {"note": out["note"], "questions": out.get("questions", [])[:5], "source": f"AI model ({model})",
-                    "unverified": verify(body, fx), "prompt": user_msg}
+            brief = out.get("brief") or draft["text"]
+            body = out["note"] + " " + " ".join(out.get("questions", [])) + " " + brief
+            return {"note": out["note"], "questions": out.get("questions", [])[:5], "brief": brief,
+                    "checks": draft["checks"], "source": f"AI model ({model})",
+                    "unverified": verify(body, fx_check), "prompt": user_msg}
         except Exception as e:
-            return {"note": res["note"], "questions": res["questions"], "unverified": [], "prompt": user_msg,
+            return {"note": res["note"], "questions": res["questions"], "brief": draft["text"], "checks": draft["checks"],
+                    "unverified": [], "prompt": user_msg,
                     "source": f"Rule-based fallback (AI call failed: {type(e).__name__})"}
-    return {"note": res["note"], "questions": res["questions"], "unverified": [], "prompt": user_msg,
-            "source": "Rule-based note (no AI key configured)"}
+    return {"note": res["note"], "questions": res["questions"], "brief": draft["text"], "checks": draft["checks"],
+            "unverified": [], "prompt": user_msg, "source": "Rule-based note (no AI key configured)"}

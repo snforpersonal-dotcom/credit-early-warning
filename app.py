@@ -80,15 +80,31 @@ def mcap(symbol):
     return market_cap_cr(symbol)
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def yinfo(symbol):
+    """Yahoo's narrow industry label (e.g. 'Steel') and market cap in Rs crore."""
+    try:
+        import yfinance as yf
+        i = yf.Ticker(symbol + ".NS").info or {}
+        mc = i.get("marketCap")
+        return i.get("industry"), (mc / 1e7 if mc else None)
+    except Exception:
+        return None, None
+
+
 def auto_peers(symbol, industry, n=3):
+    """Same NSE industry; prefer the same Yahoo sub-industry (e.g. Steel), then nearest market cap."""
     df = nse_list()
-    cands = df[(df["Industry"] == industry) & (df["Symbol"] != symbol)]["Symbol"].tolist()[:25]  # keep first load fast
-    me = mcap(symbol)
-    sized = [(c, m) for c in cands for m in [mcap(c)] if m]
+    cands = df[(df["Industry"] == industry) & (df["Symbol"] != symbol)]["Symbol"].tolist()[:40]
+    my_ind, me = yinfo(symbol)
+    info = {c: yinfo(c) for c in cands}
+    same = [c for c in cands if my_ind and info[c][0] == my_ind]
+    pool = same if len(same) >= 2 else cands
+    sized = [(c, info[c][1]) for c in pool if info[c][1]]
     if me and sized:
         sized.sort(key=lambda x: abs(x[1] - me))
         return [c for c, _ in sized[:n]]
-    return cands[:n]
+    return pool[:n]
 
 
 def fmt(v, d, suffix=""):
@@ -317,7 +333,7 @@ notes = st.session_state.setdefault("notes", {})
 if cache_key not in notes:
     use_key = key if (key and calls < MAX_AI_CALLS) else None
     with st.spinner("Writing the credit note…"):
-        notes[cache_key] = ai_note(res, use_key)
+        notes[cache_key] = ai_note(res, use_key, name=disp(target))
     if use_key:
         st.session_state["ai_calls"] = calls + 1
 n = notes[cache_key]
@@ -330,6 +346,21 @@ st.markdown(f"""<div class="panel" style="display:grid;grid-template-columns:3fr
 <div class="k" style="margin-top:8px">Source: {escape(n['source'])}. Score and action come from the rules engine; the AI only explains them.</div>{warn}</div>
 <div><div style="font-weight:700;margin-bottom:4px">Questions for the borrower</div>
 <ol style="margin:0;padding-left:20px;line-height:1.65;font-size:14px">{qs}</ol></div></div>""", unsafe_allow_html=True)
+
+# ---- recommendation explained (bottom box) ----
+chk = "".join(f"<li>{escape(c[0].upper() + c[1:])}</li>" for c in n.get("checks", [])) or \
+    "<li>Standard renewal documents and annual review.</li>"
+st.markdown(f"""<div class="panel" style="border:2px solid {STRONG}">
+<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:8px">
+<h3 style="margin:0">Why this recommendation</h3>
+<span style="background:{STRONG};color:#2A1608;border-radius:8px;padding:4px 12px;font-weight:700;font-size:14px">{escape(res['action'])}</span>
+</div>
+<div style="display:grid;grid-template-columns:3fr 2fr;gap:24px">
+<p style="margin:0;line-height:1.7;font-size:16px">{escape(n['brief'])}</p>
+<div><div style="font-weight:700;margin-bottom:4px">Before you decide</div>
+<ul style="margin:0;padding-left:20px;line-height:1.65;font-size:14px">{chk}</ul>
+<div class="k" style="margin-top:10px">Explanations of cause are possibilities to verify, not conclusions.</div></div>
+</div></div>""", unsafe_allow_html=True)
 
 # ---- workings + download ----
 with st.expander("Show workings: Altman, Beneish, yearly history, AI prompt"):
