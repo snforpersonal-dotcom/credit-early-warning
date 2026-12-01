@@ -76,8 +76,9 @@ def indicators(d, i):
     out["accruals"] = (g("pat") - g("cfo")) / ta
     out["icr"] = sdiv(g("ebit"), g("interest"))
     out["debt_ebitda"] = sdiv(g("total_debt"), ebitda) if ebitda > 0 else None
-    out["rec_days"] = g("receivables") / g("revenue") * 365
-    out["inv_days"] = g("inventory") / g("cogs") * 365
+    days = lambda num, den: (num / den * 365) if (den and den > 0 and num and num > 0) else None
+    out["rec_days"] = days(g("receivables"), g("revenue"))
+    out["inv_days"] = days(g("inventory"), g("cogs"))
     # 3-year cumulative cash conversion
     lo = max(0, i - 2)
     cp, cc = sum(d["pat"][lo:i + 1]), sum(d["cfo"][lo:i + 1])
@@ -86,31 +87,34 @@ def indicators(d, i):
     if i >= 1:
         p = i - 1
         h = lambda k: d[k][p]
-        gm_t = (g("revenue") - g("cogs")) / g("revenue")
-        gm_p = (h("revenue") - h("cogs")) / h("revenue")
+        q = lambda a, b: (a / b) if (a is not None and b not in (None, 0)) else None
+        idx = lambda v: v if (v is not None and v > 0) else 1.0   # undefined index -> neutral 1.0 (common practice)
+        gm_t = q(g("revenue") - g("cogs"), g("revenue"))
+        gm_p = q(h("revenue") - h("cogs"), h("revenue"))
         aq = lambda j: 1 - (d["current_assets"][j] + d["ppe"][j] + d["investments"][j]) / d["total_assets"][j]
-        dep = lambda j: d["depreciation"][j] / (d["depreciation"][j] + d["ppe"][j])
+        dep = lambda j: q(d["depreciation"][j], d["depreciation"][j] + d["ppe"][j])
         lev = lambda j: d["total_liabilities"][j] / d["total_assets"][j]
         m = {
-            "DSRI": (g("receivables") / g("revenue")) / (h("receivables") / h("revenue")),
-            "GMI": gm_p / gm_t,
-            "AQI": aq(i) / aq(p) if aq(p) else 1.0,
-            "SGI": g("revenue") / h("revenue"),
-            "DEPI": dep(p) / dep(i),
-            "SGAI": (g("sga") / g("revenue")) / (h("sga") / h("revenue")),
-            "LVGI": lev(i) / lev(p),
+            "DSRI": idx(q(q(g("receivables"), g("revenue")), q(h("receivables"), h("revenue")))),
+            "GMI": idx(q(gm_p, gm_t)) if (gm_p and gm_t and gm_p > 0 and gm_t > 0) else 1.0,
+            "AQI": idx(q(aq(i), aq(p))),
+            "SGI": idx(q(g("revenue"), h("revenue"))),
+            "DEPI": idx(q(dep(p), dep(i))),
+            "SGAI": idx(q(q(g("sga"), g("revenue")), q(h("sga"), h("revenue")))),
+            "LVGI": idx(q(lev(i), lev(p))),
             "TATA": out["accruals"],
         }
         m["M"] = (-4.84 + 0.920 * m["DSRI"] + 0.528 * m["GMI"] + 0.404 * m["AQI"] + 0.892 * m["SGI"]
                   + 0.115 * m["DEPI"] - 0.172 * m["SGAI"] + 4.679 * m["TATA"] - 0.327 * m["LVGI"])
         out["beneish"] = {k: round(v, 3) for k, v in m.items()}
         out["m"] = m["M"]
-        out["rev_g"] = g("revenue") / h("revenue") - 1
+        out["rev_g"] = (g("revenue") / h("revenue") - 1) if h("revenue") > 0 else None
         out["pat_g"] = (g("pat") / h("pat") - 1) if h("pat") > 0 else None
         out["cfo_g"] = (g("cfo") / h("cfo") - 1) if h("cfo") > 0 else None
         out["debt_g"] = (g("total_debt") / h("total_debt") - 1) if h("total_debt") > 0 else None
-        out["rec_days_chg"] = out["rec_days"] / (h("receivables") / h("revenue") * 365) - 1
-        out["inv_days_chg"] = out["inv_days"] / (h("inventory") / h("cogs") * 365) - 1
+        p_rec, p_inv = days(h("receivables"), h("revenue")), days(h("inventory"), h("cogs"))
+        out["rec_days_chg"] = (out["rec_days"] / p_rec - 1) if (out["rec_days"] and p_rec) else None
+        out["inv_days_chg"] = (out["inv_days"] / p_inv - 1) if (out["inv_days"] and p_inv) else None
     else:
         out["m"] = None
     return out
@@ -124,7 +128,7 @@ def cfo_pat_risk(ind):
 
 def material(days, chg):
     """True if a YoY change in days is also large in absolute days."""
-    if not chg:
+    if not chg or days is None:
         return False
     prior = days / (1 + chg)
     return abs(days - prior) >= CONFIG["wc_min_days_change"]
@@ -132,6 +136,8 @@ def material(days, chg):
 
 def wc_risk(days, chg, peer_days):
     peer_days = [p for p in peer_days if p]
+    if days is None:
+        return None          # no receivables/inventory reported (e.g. telecom, services): not scored
     if days < CONFIG["wc_min_days_level"]:
         return 0.0
     if peer_days:
@@ -160,7 +166,7 @@ def pillar_scores(ind, peer_inds):
         "rec": wc_risk(ind["rec_days"], ind.get("rec_days_chg"), [p["rec_days"] for p in peer_inds]),
         "inv": wc_risk(ind["inv_days"], ind.get("inv_days_chg"), [p["inv_days"] for p in peer_inds]),
     }
-    avg = lambda *k: round(mean([sub[x] for x in k if sub[x] is not None]), 1)
+    avg = lambda *k: round(mean([sub[x] for x in k if sub[x] is not None] or [0.0]), 1)
     pillars = {
         "distress": sub["z"],
         "earnings": avg("m", "accruals", "cfo_pat"),
@@ -207,6 +213,9 @@ def red_flags(cur, peer_curs):
     i, pi = cur["ind"], [p["ind"] for p in peer_curs]
     med = lambda k: median([p[k] for p in pi if p.get(k) is not None]) if any(p.get(k) is not None for p in pi) else None
     flags = []
+    pm = lambda k, d=2, suf="": (f"Peer median {med(k):.{d}f}{suf}" if med(k) is not None else "")
+    lt = lambda k, x: med(k) is not None and med(k) < x
+    gt = lambda k, x: med(k) is not None and med(k) > x
 
     def add(sev, key, text, peer_text, shared):
         flags.append({"severity": sev, "key": key, "text": text,
@@ -223,14 +232,14 @@ def red_flags(cur, peer_curs):
         add("high" if i["cfo_pat"] < 0.5 else "medium", "cash_conv",
             f"Only {i['cfo_pat']:.2f}x of 3-year profit converted to cash",
             f"Peer median {m:.2f}x" if m else "", m is not None and m < 0.8)
-    if i.get("rec_days_chg", 0) > 0.20 and material(i["rec_days"], i["rec_days_chg"]):
+    if (i.get("rec_days_chg") or 0) > 0.20 and material(i["rec_days"], i["rec_days_chg"]):
         m = med("rec_days")
         add("high", "receivables", f"Receivable days up {pct(i['rec_days_chg'])} to {i['rec_days']:.0f}",
-            f"Peer median {m:.0f} days", i["rec_days"] <= m * 1.2)
-    if i.get("inv_days_chg", 0) > 0.20 and material(i["inv_days"], i["inv_days_chg"]):
+            pm("rec_days", 0, " days"), m is not None and i["rec_days"] <= m * 1.2)
+    if (i.get("inv_days_chg") or 0) > 0.20 and material(i["inv_days"], i["inv_days_chg"]):
         m = med("inv_days")
         add("medium", "inventory", f"Inventory days up {pct(i['inv_days_chg'])} to {i['inv_days']:.0f}",
-            f"Peer median {m:.0f} days", i["inv_days"] <= m * 1.2)
+            pm("inv_days", 0, " days"), m is not None and i["inv_days"] <= m * 1.2)
     if i["icr"] is not None and i["icr"] < 3.0:
         m = med("icr")
         add("high" if i["icr"] < 1.5 else "medium", "icr", f"Interest coverage {i['icr']:.1f}x, below 3.0x comfort",
@@ -240,15 +249,15 @@ def red_flags(cur, peer_curs):
         txt = "EBITDA negative; debt cannot be serviced from operations" if i["debt_ebitda"] is None \
             else f"Debt/EBITDA {i['debt_ebitda']:.1f}x, above 4.0x"
         add("high", "leverage", txt, f"Peer median {m:.1f}x" if m else "", m is not None and m > 4.0)
-    if i.get("debt_g") is not None and i["debt_g"] > 0.20 and i.get("rev_g", 0) < 0.05:
+    if i.get("debt_g") is not None and i["debt_g"] > 0.20 and i.get("rev_g") is not None and i["rev_g"] < 0.05:
         add("medium", "debt_growth", f"Borrowings {pct(i['debt_g'])} while revenue {pct(i['rev_g'])}", "", False)
     if i["z"] < 1.1:
-        add("high", "distress", f"Altman Z'' {i['z']:.2f}: distress zone (<1.1)", f"Peer median {med('z'):.2f}", med("z") < 1.1)
+        add("high", "distress", f"Altman Z'' {i['z']:.2f}: distress zone (<1.1)", pm("z"), lt("z", 1.1))
     elif i["z"] < 2.6:
-        add("low", "distress", f"Altman Z'' {i['z']:.2f}: grey zone (1.1-2.6)", f"Peer median {med('z'):.2f}", med("z") < 2.6)
+        add("low", "distress", f"Altman Z'' {i['z']:.2f}: grey zone (1.1-2.6)", pm("z"), lt("z", 2.6))
     if i["m"] is not None and i["m"] > -1.78:
         add("high", "manipulation", f"Beneish M {i['m']:.2f}: above -1.78 manipulation threshold",
-            f"Peer median {med('m'):.2f}", med("m") > -1.78)
+            pm("m"), gt("m", -1.78))
     if i["accruals"] > 0.05:
         add("medium", "accruals", f"Accruals {i['accruals'] * 100:.1f}% of assets: profit ahead of cash", "", False)
     order = {"high": 0, "medium": 1, "low": 2}
