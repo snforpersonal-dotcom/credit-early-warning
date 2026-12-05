@@ -36,7 +36,7 @@ IND_LABEL = {"z": "Altman Z″", "m": "Beneish M-score", "accruals": "Accruals /
 PILLAR_LABEL = {"distress": "Distress (Altman Z″)", "earnings": "Earnings quality", "debt": "Debt servicing",
                 "wc": "Working capital"}
 DECISION = {
-    ("Low", "better"): "Renew or increase limit", ("Low", "inline"): "Renew",
+    ("Low", "better"): "Renew; consider a higher limit only if need is shown", ("Low", "inline"): "Renew",
     ("Low", "worse"): "Renew, monitor the weak area",
     ("Moderate", "better"): "Renew on normal terms", ("Moderate", "inline"): "Renew with standard covenants",
     ("Moderate", "worse"): "Renew with tighter covenants",
@@ -45,6 +45,35 @@ DECISION = {
     ("Critical", "better"): "Watch-list, no new lending", ("Critical", "inline"): "Do not increase; review sector",
     ("Critical", "worse"): "Exit / decline renewal",
 }
+# which scored indicators each raw input feeds (used to say whether a missing input matters for the score)
+FIELD_USE = {
+    "revenue": ["m", "rec"], "cogs": ["m", "inv"], "sga": ["m"], "depreciation": ["m", "de"], "interest": ["icr"],
+    "pbt": ["icr", "de", "z"], "pat": ["accruals", "cfo_pat"], "cfo": ["accruals", "cfo_pat", "m"], "other_income": [],
+    "exceptional": ["icr", "de"], "ebit": ["icr", "de", "z"], "receivables": ["m", "rec"], "inventory": ["inv"],
+    "ppe": ["m"], "investments": ["m"], "cash": [], "current_assets": ["z", "m"], "current_liabilities": ["z"],
+    "total_assets": ["z", "m", "accruals"], "total_debt": ["de", "m"], "total_liabilities": ["z", "m"],
+    "book_equity": ["z"], "retained_earnings": ["z"],
+}
+OPTIONAL_USE = {"other_income": "used only for the 'excluding all other income' sensitivity",
+                "cash": "not used in scoring"}
+
+
+def input_coverage(res):
+    """Exact numerator/denominator for the data-coverage tile."""
+    d, cur = res["data"], res["cur"]
+    st_ = d.get("status", {})
+    last = lambda k: (st_.get(k) or [None])[-1]
+    inds = [k for ks in PILLARS.values() for k in ks]
+    computed = [k for k in inds if cur["sub"].get(k) is not None]
+    unavailable = [k for k in st_ if last(k) == U]
+    optional = [k for k in unavailable if not FIELD_USE.get(k)]
+    required_missing = [k for k in unavailable if FIELD_USE.get(k)]
+    estimated = [k for k in st_ if last(k) == E]
+    return {"n_ind": len(inds), "n_computed": len(computed), "missing_ind": [k for k in inds if k not in computed],
+            "optional": optional, "optional_why": {k: OPTIONAL_USE.get(k, "not used in scoring") for k in optional},
+            "required_missing": required_missing, "estimated": estimated, "weighted": cur["coverage"]}
+
+
 EVENT = {"exceptional": "earnings_vs_cash", "unverified_oi": "earnings_vs_cash", "profit_cash": "earnings_vs_cash",
          "accruals": "earnings_vs_cash", "cash_conv": "earnings_vs_cash",
          "negative_networth": "solvency", "distress": "solvency",

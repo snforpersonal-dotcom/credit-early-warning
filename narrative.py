@@ -332,6 +332,9 @@ Rules:
 - Name only the borrower or "the selected peers"; mention only the periods given.
 - Describe causes as possibilities ("may be contributing"), never as facts or accusations.
 - If the borrower is healthy, explain why routine monitoring is reasonable.
+- Never argue for a different action than ACTION. Do not propose increasing the facility: a higher limit needs
+  evidence of funding need and utilisation, which the data do not contain.
+- Write changes with words, not double signs ("fell 22%", not "fell -22%"); give CEWS scores as whole numbers.
 - The note must be 70-110 words: main change, peer comparison, one counter-signal if the evidence supports one,
   and the implication for renewal.
 
@@ -561,4 +564,79 @@ def _display(it):
         return f"{v:+.0f}%" if it.get("direction") else f"{v:.0f}%"
     if u == "₹ cr":
         return _cr(v)
+    if u == "score":
+        return f"{v:.0f}"
     return f"{v:.2f}"
+
+
+# ---------------------------------------------------------------- three-sentence decision summary
+def _crore(v):
+    return f"₹{abs(v):,.0f} crore"
+
+
+def decision_summary(res, rule=None):
+    """Action, strongest reason and next check, in three sentences. Python only; every figure comes from `res`."""
+    rule = rule or rule_note(res)
+    i, y = res["cur"]["ind"], res["year"]
+    py = res["prev"]["year"] if res["prev"] else None
+    out = []
+    if res["action"] == "Additional information required":
+        return [f"The {y} data cannot support a renewal decision: {res['action_note']}.",
+                "The score is shown for reference only.",
+                "Obtain the latest audited statements, including the notes on borrowings, interest and other income."]
+    flags = [f for f in res["flags"] if f["severity"] in ("high", "medium")]
+    own = [f for f in flags if f["scope"] == "Company-specific"]
+    main = (own or flags or [None])[0]
+    # 1. strongest reason
+    if main is None:
+        bits = []
+        if i.get("cfo_g") is not None and i.get("cfo") is not None:
+            bits.append(f"operating cash flow {'rose' if i['cfo_g'] >= 0 else 'fell'} {abs(i['cfo_g']) * 100:.0f}% to {_crore(i['cfo'])}")
+        if i.get("debt_g") is not None:
+            bits.append("borrowings were broadly unchanged" if abs(i["debt_g"]) < 0.005 else
+                        f"borrowings {'fell' if i['debt_g'] < 0 else 'rose'} {abs(i['debt_g']) * 100:.0f}%")
+        if i.get("icr") is not None:
+            bits.append(f"adjusted interest cover was {i['icr']:.1f}×")
+        elif i.get("cfo_pat") is not None:
+            bits.append(f"three-year operating cash flow was {i['cfo_pat']:.1f}× profit")
+        if bits:
+            out.append(f"{y} " + (", ".join(bits[:-1]) + ", and " + bits[-1] if len(bits) > 1 else bits[0]) + ".")
+        else:
+            out.append(f"No warning thresholds were crossed in {y}.")
+    else:
+        same = "the selected peers do not show the same pattern" if main["scope"] == "Company-specific" \
+            else "the selected peers show the same pattern, so it looks sector-wide"
+        out.append(f"Main concern: {main['text']}; {same}.")
+    # 2. what moved the score
+    ch = res.get("change")
+    if not ch:
+        out.append("There is no comparable prior year, so the change in CEWS is not assessed.")
+    elif abs(ch["total"]) < 0.5:
+        out.append(f"CEWS was broadly unchanged from {py} ({res['cur']['score']:.0f}).")
+    else:
+        rows = sorted(ch["rows"], key=lambda r: -abs(r["change"]))
+        top = rows[0]
+        word = "improvement" if ch["total"] < 0 else "deterioration"
+        lab = PILLAR_LABEL[top["pillar"]].split(" (")[0].lower().replace(" ", "-") if top["pillar"] == "earnings" else PILLAR_LABEL[top["pillar"]].split(" (")[0].lower()
+        same_dir = (top["change"] < 0) == (ch["total"] < 0)
+        if same_dir and abs(top["change"]) >= 0.8 * abs(ch["total"]):
+            out.append(f"The {lab} pillar accounted for the {abs(ch['total']):.1f}-point {word} in CEWS.")
+        elif same_dir:
+            out.append(f"The {lab} pillar contributed most ({abs(top['change']):.1f} of the {abs(ch['total']):.1f}-point {word} in CEWS).")
+        else:
+            out.append(f"CEWS moved {abs(ch['total']):.1f} points ({word}); the largest single move was {lab} "
+                       f"({top['change']:+.1f}).")
+    # 3. next check
+    when = "Before deciding" if res["band"] in ("High", "Critical") else "Before renewal"
+    if res["action"] == "Renew; consider a higher limit only if need is shown" and main is None:
+        what = "the improvement in cash generation" if (i.get("cfo_g") or 0) > 0 else "current performance"
+        out.append(f"Before considering a higher limit, check current utilisation and whether {what} is sustainable.")
+    elif main is None and res.get("position") == "worse" and res.get("gap") is not None:
+        out.append(f"It scores {res['gap']:.0f} points above the selected peers' median, so before renewal ask the borrower: "
+                   + rule["question"])
+    elif main is None:
+        out.append("Before renewal, confirm there have been no material changes since the year-end, such as new borrowing "
+                   "or the loss of a large customer.")
+    else:
+        out.append(f"{when}, ask the borrower: " + rule["question"])
+    return out

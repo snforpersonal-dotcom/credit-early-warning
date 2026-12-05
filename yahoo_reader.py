@@ -123,7 +123,7 @@ def fetch_yahoo(symbol, industry=None):
             "name": info.get("longName") or symbol, "ticker": symbol, "industry": industry or "Not stated",
             "sector": industry or "Not stated", "sub_industry": info.get("industry"),
             "market_cap": round(mc / CR, 0) if mc else None,
-            "basis": "Not stated by Yahoo (usually consolidated)", "source": "Yahoo Finance (yfinance)",
+            "basis": "Reporting basis unconfirmed (Yahoo does not say standalone or consolidated)", "source": "Yahoo Finance (yfinance)",
             "retrieved_at": datetime.now(IST).strftime("%d %b %Y, %H:%M IST"), "is_financial": False,
             "exceptional_method": "Reported by Yahoo ('Total Unusual Items')", "quarters": [],
             "fills": sorted(fills),
@@ -134,12 +134,17 @@ def fetch_yahoo(symbol, industry=None):
             }}
 
 
-def yahoo_info(symbol):
-    """Narrow industry label and market cap (Rs crore); (None, None) on failure."""
+def yahoo_info(symbol, raise_on_fail=False):
+    """(narrow industry, market cap in Rs crore, last fiscal-year end, sector); Nones on failure."""
     try:
         import yfinance as yf
         i = yf.Ticker(symbol + ".NS").info or {}
         mc = i.get("marketCap")
-        return i.get("industry"), (mc / CR if mc else None), i.get("lastFiscalYearEnd")
+        out = (i.get("industry"), (mc / CR if mc else None), i.get("lastFiscalYearEnd"), i.get("sector"))
     except Exception:
-        return None, None, None
+        if raise_on_fail:
+            raise
+        return None, None, None, None
+    if raise_on_fail and out[0] is None and out[1] is None:
+        raise LookupError(f"no Yahoo profile for {symbol}")
+    return out

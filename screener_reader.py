@@ -97,7 +97,7 @@ def identify_exceptional(quarters, fy_keys):
     return per_fy, detail
 
 
-def read_screener(path_or_file, sector=None, basis="Not stated in file"):
+def read_screener(path_or_file, sector=None, basis="Reporting basis unconfirmed (not stated in the file)"):
     meta, b = parse_sheet(path_or_file)
     pl, bs, cf, q = b["pl"], b["bs"], b["cf"], b["q"]
     keys = [(d.year, d.month) for d in meta["dates"]["pl"]]

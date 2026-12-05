@@ -10,8 +10,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import analyse, stress, stress_text, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
-from narrative import ai_note
+from engine import analyse, stress, stress_text, input_coverage, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
+from narrative import ai_note, rule_note, decision_summary
 from excel_export import build_excel
 from screener_reader import read_screener, ScreenerFormatError
 
@@ -29,11 +29,18 @@ st.markdown(f"""<style>
 .block-container {{ padding-top:3.2rem; max-width:1320px; }}
 .panel {{ background:{PANEL}; color:{INK}; border-radius:14px; padding:16px 18px; margin-bottom:12px; }}
 .panel h3 {{ margin:0 0 8px; font-size:19px; color:{INK}; }}
+.bustrip {{ display:flex; flex-wrap:wrap; align-items:center; gap:6px; }}
+.bu {{ background:#fff; border:1px solid {LINE}; border-radius:10px; padding:6px 10px; min-width:72px; }}
+.bv {{ font-weight:700; font-size:16px; }}
+.arrow {{ color:{MUTE}; }}
+details.explain {{ margin-top:10px; background:rgba(255,255,255,.45); border-radius:10px; padding:8px 12px; }}
+details.explain summary {{ cursor:pointer; font-weight:700; color:{INK}; }}
+@media (min-width: 900px) {{ .eqh {{ min-height:372px; box-sizing:border-box; }} }}
 .k {{ font-size:12px; color:{MUTE}; }}
 .big {{ font-size:30px; font-weight:700; line-height:1.15; }}
 .ident {{ color:#C9D1DB; font-size:13px; margin:2px 0 10px; }}
 .ident b {{ color:#E6EAF0; font-weight:600; }}
-.decide {{ display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1fr); gap:12px; }}
+.decide {{ display:grid; grid-template-columns:minmax(0,2.2fr) minmax(0,1fr); gap:12px; align-items:start; }}
 .tiles {{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }}
 .tile {{ background:{PANEL}; color:{INK}; border-radius:12px; padding:12px 14px; }}
 .action {{ background:{STRONG}; color:{INK}; border-radius:14px; padding:18px 20px; }}
@@ -100,30 +107,43 @@ def yahoo(symbol, industry):
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def yinfo(symbol):
+def _yinfo_cached(symbol):
     from yahoo_reader import yahoo_info
-    return yahoo_info(symbol)
+    return yahoo_info(symbol, raise_on_fail=True)      # failures raise, so they are not cached
 
 
-def auto_peers(symbol, industry, n=3):
-    """Same NSE industry; prefer the same Yahoo sub-industry; then nearest market cap. Returns {peer: reason}."""
+def yinfo(symbol):
+    for _ in range(2):                                  # one retry: Yahoo often refuses the first call under load
+        try:
+            return _yinfo_cached(symbol)
+        except Exception:
+            continue
+    return None, None, None, None
+
+
+def auto_peers(symbol, industry, cname, n=3):
+    """Ranked peers with reasons (see peers.py). Returns (chosen {peer: reason}, backups [(peer, reason)])."""
+    from concurrent.futures import ThreadPoolExecutor
+    from peers import shortlist, rank_peers
     df = nse_list()
-    cands = df[(df["Industry"] == industry) & (df["Symbol"] != symbol)]["Symbol"].tolist()[:40]
-    my_sub, my_mc, _ = yinfo(symbol)
-    info = {c: yinfo(c) for c in cands}
-    same = [c for c in cands if my_sub and info[c][0] == my_sub]
-    pool = same if len(same) >= 2 else cands
-    sized = sorted(((c, info[c][1]) for c in pool if info[c][1]), key=lambda x: abs(x[1] - my_mc) if my_mc else 0)
-    chosen = [c for c, _ in sized[:n]] if my_mc and sized else pool[:n]
-    reasons = {}
-    for c in chosen:
-        bits = [f"same NSE industry ({industry})"]
-        if c in same:
-            bits.append(f"same business activity ({my_sub})")
-        if info[c][1] and my_mc:
-            bits.append(f"market cap ₹{info[c][1]:,.0f} cr vs ₹{my_mc:,.0f} cr")
-        reasons[c] = "; ".join(bits)
-    return reasons
+    uni = df[df["Industry"] != FIN][["Symbol", "Company Name", "Industry"]].to_dict("records")
+    target = {"Symbol": symbol, "Company Name": cname, "Industry": industry}
+    cands = shortlist(symbol, industry, cname, uni)
+    syms = [symbol] + [c["Symbol"] for c in cands]
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        info = dict(zip(syms, ex.map(yinfo, syms)))
+    ranked = rank_peers(target, cands, info, n)
+    chosen = {p: f"{r} · similarity {sc:.1f}" for p, sc, r in ranked[:n]}
+    backups = [(p, f"{r} · similarity {sc:.1f}") for p, sc, r in ranked[n:n + 4]]
+    return chosen, backups
+
+
+def basis_html(b):
+    b = b or "Reporting basis unconfirmed"
+    if b.startswith("Reporting basis unconfirmed"):
+        head, _, tail = b.partition(" (")
+        return f"<b>{escape(head)}</b>" + (f" ({escape(tail)}" if tail else "")
+    return f"Basis: <b>{escape(b)}</b>"
 
 
 def _secret(name):
@@ -182,8 +202,8 @@ if mode.startswith("Search"):
         st.error(f"{cname} is a bank, NBFC or insurer. These are outside the model's scope: they need NPA, capital-adequacy "
                  "and liquidity measures rather than Altman, Beneish and coverage ratios.")
     with st.spinner("Finding comparable peers…"):
-        reasons = auto_peers(sym, industry) if not excluded else {}
-    options = df[(df["Industry"] == industry) & (df["Symbol"] != sym)]["Symbol"].tolist() if industry != "Not in Nifty 500 list" else []
+        reasons, backups = auto_peers(sym, industry, cname) if not excluded else ({}, [])
+    options = df[(df["Industry"] != FIN) & (df["Symbol"] != sym)]["Symbol"].tolist()
     peer_syms = st.multiselect("Selected peers (2-3; edit freely)", options, default=[p for p in reasons if p in options],
                                max_selections=3)
     c3.write(""); c3.write("")
@@ -191,12 +211,26 @@ if mode.startswith("Search"):
     if go_btn and not excluded:
         data, errors = {}, []
         with st.spinner(f"Fetching {sym} and peers from Yahoo Finance…"):
+            ind_of = dict(zip(df["Symbol"], df["Industry"]))
             for s in [sym] + peer_syms:
                 try:
-                    d = yahoo(s, industry)
+                    d = yahoo(s, ind_of.get(s, industry))
                     data[s] = {**d, "name": d["name"] if s != sym else (cname if cname != sym else d["name"])}
                 except Exception as e:
                     errors.append(f"{s}: {e}")
+            # replace auto-picked peers that have no statements with the next-ranked candidates
+            spare = [b for b in backups if b[0] not in peer_syms]
+            for s in [p for p in peer_syms if p not in data and p in reasons]:
+                while spare:
+                    b, why = spare.pop(0)
+                    try:
+                        d = yahoo(b, ind_of.get(b, industry))
+                        data[b] = d
+                        peer_syms = [b if x == s else x for x in peer_syms]
+                        reasons[b] = f"replacement for {s} (no Yahoo statements): {why}"
+                        break
+                    except Exception as e:
+                        errors.append(f"{b}: {e}")
         if sym not in data:
             st.session_state["error"] = (f"Could not load {sym} from Yahoo Finance ({'; '.join(errors)}).")
         else:
@@ -222,7 +256,7 @@ else:
         data, bad = {}, []
         for f in files:
             try:
-                d = read_screener(f, sector, basis if basis != "Not sure" else "Not stated in file")
+                d = read_screener(f, sector, basis if basis != "Not sure" else "Reporting basis unconfirmed (not stated in the file)")
                 data[d["name"]] = d
             except ScreenerFormatError as e:
                 bad.append(f"{f.name}: {e}")
@@ -264,7 +298,7 @@ name = d["name"]
 fy_end = (d.get("fy_end") or [""])[-1]
 st.markdown(f"<h2 style='color:#E6EAF0;margin:6px 0 0'>{escape(name)}</h2>"
             f"<div class='ident'><b>{escape(d.get('ticker') or 'Ticker n/a')}</b> · {escape(d.get('industry') or '')} · "
-            f"<b>{res['year']}</b> (year ended {fy_end}) · Basis: <b>{escape(d.get('basis') or '')}</b> · "
+            f"<b>{res['year']}</b> (year ended {fy_end}) · {basis_html(d.get('basis'))} · "
             f"Source: {escape(d.get('source') or '')} · Retrieved: {escape(d.get('retrieved_at') or 'uploaded file')}</div>",
             unsafe_allow_html=True)
 if mode.startswith("Search") and d.get("ticker") and d.get("ticker") != sym:
@@ -286,26 +320,44 @@ if res["peer_adequate"]:
     peer_k = f"median of {len(res['peer_scores'])} selected peers · gap {res['gap']:+.0f} ({res['position']})"
 else:
     peer_v, peer_k = "n/a", "fewer than two selected peers with comparable data"
-n_est = sum(1 for k, v in d.get("status", {}).items() if v and v[-1] == E)
-n_un = sum(1 for k, v in d.get("status", {}).items() if v and v[-1] == U)
-cov_k = f"{n_est} inputs estimated · {n_un} unavailable" + (" · Altman Z″ estimated" if ind["meta"]["z"]["status"] == E else "")
+cov = input_coverage(res)
+NICE = lambda k: k.replace("_", " ")
+cov_big = f"{cov['n_computed']} / {cov['n_ind']}"
+if not cov["required_missing"] and not cov["missing_ind"]:
+    cov_k = "All required scoring inputs available"
+    if cov["optional"]:
+        cov_k += (f" · {len(cov['optional'])} optional field{'s' if len(cov['optional']) > 1 else ''} unavailable ("
+                  + "; ".join(f"{NICE(k)}: {cov['optional_why'][k]}" for k in cov["optional"]) + ")")
+else:
+    miss = [IND_LABEL[k] for k in cov["missing_ind"]]
+    cov_k = (f"Not computed: {', '.join(miss)} · " if miss else "") + \
+            (f"missing inputs: {', '.join(NICE(k) for k in cov['required_missing'])} · " if cov["required_missing"] else "") + \
+            f"weighted coverage {cov['weighted'] * 100:.0f}% (weights rescaled)"
+if cov["estimated"]:
+    cov_k += f" · {len(cov['estimated'])} inputs estimated" + (" (incl. Altman Z″ lines)" if ind["meta"]["z"]["status"] == E else "")
 action_note = f"<div class='k' style='color:#5A2A08;margin-top:6px'>{escape(res['action_note'])}</div>" if res["action_note"] else ""
+summary = decision_summary(res, view.get("rule") or rule_note(res))
+summary_html = " ".join(escape(x) for x in summary)
 st.markdown(f"""<div class="decide">
 <div class="action">
   <div class="k" style="color:#5A2A08">Proposed action for {escape(res['year'])} renewal</div>
   <div class="h">{escape(res['action'])}</div>{action_note}
-  <div style="font-size:15.5px;line-height:1.6">{escape(note['note'])}</div>
-  <div class="ask"><div class="k" style="font-weight:700;color:{INK}">Verify before renewal: ask the borrower</div>
-  <div style="font-size:15px;margin-top:2px">{escape(note['question'])}</div></div>
-  <div class="k" style="color:#5A2A08;margin-top:8px">{escape(note['source'])}</div>
+  <div style="font-size:16px;line-height:1.6">{summary_html}</div>
+  <details class="explain"><summary>Explain this recommendation</summary>
+    <div style="font-size:15px;line-height:1.6;margin-top:6px">{escape(note['note'])}</div>
+    <div class="ask"><div class="k" style="font-weight:700;color:{INK}">Question for the borrower</div>
+    <div style="font-size:15px;margin-top:2px">{escape(note['question'])}</div></div>
+    <div class="k" style="color:#5A2A08;margin-top:6px">{escape(note['source'])}</div>
+  </details>
+  <div class="k" style="color:#5A2A08;margin-top:8px">Summary calculated from the figures below · detailed note: {escape(note['source'].split(':')[0].split(',')[0])}</div>
 </div>
 <div class="tiles">
-  <div class="tile" style="grid-column:span 2"><div class="k">Final CEWS (0 safe, 100 critical)</div>
+  <div class="tile" style="grid-column:span 2"><div class="k">Final CEWS (0 = lowest modelled concern, 100 = highest)</div>
     <div class="big" style="color:{bc}">{score_line} · {escape(res['band'] or 'n/a')}</div>
     <div class="k">{escape(build)} · base band {escape(res['band_base'] or 'n/a')}{ovr}</div></div>
   <div class="tile"><div class="k">Change</div><div class="big" style="color:{chg_c}">{chg_v}</div><div class="k">{escape(chg_k)}</div></div>
   <div class="tile"><div class="k">Peer benchmark</div><div class="big">{peer_v}</div><div class="k">{escape(peer_k)}</div></div>
-  <div class="tile" style="grid-column:span 2"><div class="k">Data coverage</div><div class="big">{cur['coverage'] * 100:.0f}%</div>
+  <div class="tile" style="grid-column:span 2"><div class="k">Data coverage: scored indicators computed</div><div class="big">{cov_big}</div>
     <div class="k">{escape(cov_k)}</div></div>
 </div></div>""", unsafe_allow_html=True)
 
@@ -323,7 +375,7 @@ with c1:
     fig.add_trace(go.Scatter(x=[x["year"] for x in hh], y=[x["score"] for x in hh], name=name, mode="lines+markers",
                              line=dict(color=ACCENT, width=4)))
     fig.update_layout(title=dict(text="<b>CEWS trend: company vs selected peers</b>", x=0.02, font=dict(size=17, color=INK)),
-                      paper_bgcolor=PANEL, plot_bgcolor=PANEL, font=dict(color=INK), height=330,
+                      paper_bgcolor=PANEL, plot_bgcolor=PANEL, font=dict(color=INK), height=372,
                       yaxis=dict(range=[0, 100], gridcolor=LINE, tickvals=[0, 30, 50, 70, 100], tickfont=dict(color=MUTE)),
                       xaxis=dict(tickfont=dict(color=MUTE)), margin=dict(l=44, r=16, t=50, b=10),
                       legend=dict(orientation="h", y=-0.14, font=dict(color=INK)))
@@ -340,17 +392,56 @@ with c2:
                  f"<td style='font-weight:800'>{ch['total']:+.1f}</td></tr>")
         foot = ("* effective weight changed because data availability changed." if any(r["weight_changed"] for r in ch["rows"])
                 else "Weights unchanged; contributions = effective pillar weight × pillar score.")
-        st.markdown(f"<div class='panel'><h3>Why did the score change?</h3><table class='tbl'><thead><tr><th class='l'>Pillar contribution"
+        st.markdown(f"<div class='panel eqh'><h3>Why did the score change?</h3><table class='tbl'><thead><tr><th class='l'>Pillar contribution"
                     f"</th><th>{ch['prev_year']}</th><th>{ch['cur_year']}</th><th>Change</th></tr></thead><tbody>{rows}</tbody></table>"
                     f"<div class='k' style='margin-top:6px'>{foot} {escape(cur.get('penalty_note') or '')}</div></div>",
                     unsafe_allow_html=True)
     else:
-        st.markdown("<div class='panel'><h3>Why did the score change?</h3>No comparable prior year.</div>", unsafe_allow_html=True)
-    b = (f"<tr><td>Base CEWS (unpenalised)</td><td>{cur['base']:.1f}</td></tr><tr><td>Trend penalty</td><td>{cur['penalty']}</td></tr>"
-         f"<tr><td>Numerical score</td><td>{cur['score']:.1f}</td></tr><tr><td>Base band</td><td>{res['band_base']}</td></tr>"
-         f"<tr><td>Override</td><td>{escape('; '.join(res['override']) or 'none')}</td></tr>"
-         f"<tr><td><b>Final band</b></td><td><b>{res['band']}</b></td></tr>") if cur["base"] is not None else "<tr><td>Score not computable</td><td></td></tr>"
-    st.markdown(f"<div class='panel'><h3>Score build-up</h3><table class='tbl'>{b}</table></div>", unsafe_allow_html=True)
+        st.markdown("<div class='panel eqh'><h3>Why did the score change?</h3>No comparable prior year.</div>", unsafe_allow_html=True)
+
+with st.expander("Show workings: score build-up (base, trend penalty, override, final band)"):
+        if cur["base"] is not None:
+            cells = [("Base CEWS", f"{cur['base']:.1f}"), ("Trend penalty", f"+{cur['penalty']}"), ("Score", f"{cur['score']:.1f}"),
+                     ("Base band", res["band_base"]), ("Override", "yes" if res["override"] else "none"), ("Final band", res["band"])]
+            cell_html = "".join(f"<div class='bu'><div class='k'>{escape(a)}</div><div class='bv'>{escape(str(b_))}</div></div>"
+                                + ("<div class='arrow'>→</div>" if k < len(cells) - 1 else "") for k, (a, b_) in enumerate(cells))
+            ov = f"<div class='k' style='margin-top:6px'>Override: {escape('; '.join(res['override']))}</div>" if res["override"] else ""
+            st.markdown(f"<div class='panel'><h3>Score build-up</h3><div class='bustrip'>{cell_html}</div>{ov}</div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='panel'><h3>Score build-up</h3>Score not computable.</div>", unsafe_allow_html=True)
+
+# ---------------------------------------------------------------- heat-map
+COLS = [("z", "Altman Z″", "z", lambda v: f_num(v)), ("m", "Beneish M", "m", lambda v: f_num(v)),
+        ("cfo_pat", "CFO/PAT 3-yr", "cfo_pat", lambda v: f_x(v, 2)), ("icr", "Interest cover*", "icr", f_x),
+        ("de", "Debt/EBITDA*", "de", f_x), ("rec_days", "Receivable days", "rec", f_days), ("inv_days", "Inventory days", "inv", f_days)]
+
+
+def heat_cell(risk, txt, status):
+    if risk is None:
+        return f"<td style='background:#EDE3DA;color:{MUTE}'>{txt}</td>"
+    for cut, bg, fg in HEAT:
+        if risk < cut:
+            mark = " ᵉ" if status == E else ""
+            return f"<td style='background:{bg};color:{fg}'>{txt}{mark}</td>"
+
+
+def heat_row(label, entry, bold):
+    i = entry["ind"]
+    cells = f"<td class='n' style='font-weight:{700 if bold else 400}'>{escape(label)}</td>"
+    for k, _, sk, f in COLS:
+        cells += heat_cell(entry["sub"].get(sk), f(i.get(k)), i["meta"].get(k, i["meta"].get(f"{k}_days", {})).get("status"))
+    sc = entry["score"]
+    bg = "#4D7C5A" if sc is not None and sc < 30 else "#C2410C" if sc is not None and sc < 70 else "#9F1239"
+    cells += f"<td style='background:{bg};color:#fff;font-weight:700'>{'n/a' if sc is None else f'{sc:.0f}'}</td>"
+    return f"<tr>{cells}</tr>"
+
+
+body = heat_row(name, cur, True) + "".join(heat_row(p, res["peer_cur"][p], False) for p in res["peers"] if res["peer_cur"].get(p))
+st.markdown(f"<div class='panel scroll'><h3>Risk heat-map, {res['year']}</h3><table class='heat'><thead><tr><th style='text-align:left'>"
+            f"Company</th>{''.join(f'<th>{c[1]}</th>' for c in COLS)}<th>CEWS</th></tr></thead><tbody>{body}</tbody></table>"
+            "<div class='k'>Colour = indicator risk (green safe · light orange watch · deep orange concern · red danger · grey unavailable). "
+            "ᵉ = estimated input. * before identified exceptional items. Days on average balances where the prior year exists.</div></div>",
+            unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- pillars and peers
 c1, c2 = st.columns(2)
@@ -394,39 +485,6 @@ with c2:
     else:
         st.markdown("<div class='panel'><h3>Selected peers</h3>No peers selected; the action is an absolute review.</div>",
                     unsafe_allow_html=True)
-
-# ---------------------------------------------------------------- heat-map
-COLS = [("z", "Altman Z″", "z", lambda v: f_num(v)), ("m", "Beneish M", "m", lambda v: f_num(v)),
-        ("cfo_pat", "CFO/PAT 3-yr", "cfo_pat", lambda v: f_x(v, 2)), ("icr", "Interest cover*", "icr", f_x),
-        ("de", "Debt/EBITDA*", "de", f_x), ("rec_days", "Receivable days", "rec", f_days), ("inv_days", "Inventory days", "inv", f_days)]
-
-
-def heat_cell(risk, txt, status):
-    if risk is None:
-        return f"<td style='background:#EDE3DA;color:{MUTE}'>{txt}</td>"
-    for cut, bg, fg in HEAT:
-        if risk < cut:
-            mark = " ᵉ" if status == E else ""
-            return f"<td style='background:{bg};color:{fg}'>{txt}{mark}</td>"
-
-
-def heat_row(label, entry, bold):
-    i = entry["ind"]
-    cells = f"<td class='n' style='font-weight:{700 if bold else 400}'>{escape(label)}</td>"
-    for k, _, sk, f in COLS:
-        cells += heat_cell(entry["sub"].get(sk), f(i.get(k)), i["meta"].get(k, i["meta"].get(f"{k}_days", {})).get("status"))
-    sc = entry["score"]
-    bg = "#4D7C5A" if sc is not None and sc < 30 else "#C2410C" if sc is not None and sc < 70 else "#9F1239"
-    cells += f"<td style='background:{bg};color:#fff;font-weight:700'>{'n/a' if sc is None else f'{sc:.0f}'}</td>"
-    return f"<tr>{cells}</tr>"
-
-
-body = heat_row(name, cur, True) + "".join(heat_row(p, res["peer_cur"][p], False) for p in res["peers"] if res["peer_cur"].get(p))
-st.markdown(f"<div class='panel scroll'><h3>Risk heat-map, {res['year']}</h3><table class='heat'><thead><tr><th style='text-align:left'>"
-            f"Company</th>{''.join(f'<th>{c[1]}</th>' for c in COLS)}<th>CEWS</th></tr></thead><tbody>{body}</tbody></table>"
-            "<div class='k'>Colour = indicator risk (green safe · light orange watch · deep orange concern · red danger · grey unavailable). "
-            "ᵉ = estimated input. * before identified exceptional items. Days on average balances where the prior year exists.</div></div>",
-            unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- flags and earnings measures
 c1, c2 = st.columns(2)
