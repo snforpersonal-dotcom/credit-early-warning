@@ -415,41 +415,105 @@ class AIError(RuntimeError):
     pass
 
 
+GEMINI_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "headline": {"type": "STRING"}, "note": {"type": "STRING"}, "question": {"type": "STRING"},
+        "evidence_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "claims": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
+            "evidence_id": {"type": "STRING"}, "direction": {"type": "STRING"}}}},
+    },
+    "required": ["headline", "note", "question", "evidence_ids"],
+}
+
+
+def parse_json_reply(txt):
+    """Pull one JSON object out of a model reply (handles code fences and extra text)."""
+    t = (txt or "").strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t)
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    start = t.find("{")
+    if start < 0:
+        raise AIError(f"reply had no JSON (starts: {t[:40]!r})")
+    depth, instr, esc = 0, False, False
+    for k, ch in enumerate(t[start:], start):
+        if instr:
+            esc = (ch == "\\") and not esc
+            if ch == '"' and not esc:
+                instr = False
+            continue
+        if ch == '"':
+            instr = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return json.loads(t[start:k + 1])
+    raise AIError("reply JSON was cut off before it finished")
+
+
 def _gemini_call(api_key, model, prompt):
-    """Google Gemini REST call (free tier available). Returns the model's text.
-    Tries the header form of the key, then the ?key= form, then a fallback model if the named one is not found."""
+    """Google Gemini REST call (free tier available). Returns the reply text.
+    Asks for schema-constrained JSON with light reasoning; falls back to simpler settings and other model names."""
     import requests
-    body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096, "responseMimeType": "application/json"}}
+    base_cfg = {"temperature": 0.2, "maxOutputTokens": 8192, "responseMimeType": "application/json"}
+    configs = [dict(base_cfg, responseSchema=GEMINI_SCHEMA, thinkingConfig={"thinkingLevel": "low"}),
+               dict(base_cfg, responseSchema=GEMINI_SCHEMA),
+               dict(base_cfg)]
     last = "no response"
     for m in dict.fromkeys([model, "gemini-flash-latest", "gemini-2.5-flash"]):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-        for how in ("header", "param"):
-            try:
-                if how == "header":
-                    r = requests.post(url, json=body, headers={"x-goog-api-key": api_key}, timeout=60)
-                else:
-                    r = requests.post(url, json=body, params={"key": api_key}, timeout=60)
-            except Exception as e:
-                last = f"network error {type(e).__name__}"
+        not_found = False
+        for cfg in configs:
+            body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": cfg}
+            r = None
+            for kw in ({"headers": {"x-goog-api-key": api_key}}, {"params": {"key": api_key}}):
+                try:
+                    r = requests.post(url, json=body, timeout=90, **kw)
+                except Exception as e:
+                    last = f"network error {type(e).__name__}"
+                    r = None
+                    continue
+                if r.status_code not in (401, 403):
+                    break
+            if r is None:
                 continue
             if r.status_code == 200:
                 try:
-                    parts = r.json()["candidates"][0]["content"]["parts"]
+                    cand = r.json()["candidates"][0]
+                    parts = cand.get("content", {}).get("parts", [])
+                    txt = "".join(x.get("text", "") for x in parts if not x.get("thought"))
                 except Exception:
-                    raise AIError(f"Gemini returned no text (model {m})")
-                return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+                    last = f"Gemini returned no candidates (model {m})"
+                    continue
+                if txt.strip():
+                    try:
+                        parse_json_reply(txt)
+                        return txt
+                    except Exception as e:
+                        last = f"model {m}: {e} (finish {cand.get('finishReason', '?')})"
+                        continue
+                last = f"model {m}: empty reply (finish {cand.get('finishReason', '?')})"
+                continue
             try:
                 msg = r.json().get("error", {}).get("message", "")
             except Exception:
                 msg = r.text[:120]
-            msg = msg.replace(api_key, "***")[:140]
-            last = f"Gemini HTTP {r.status_code} for model {m}: {msg}"
+            last = f"Gemini HTTP {r.status_code} for model {m}: {msg.replace(api_key, '***')[:140]}"
             if r.status_code == 429:
-                raise AIError(f"Gemini free-tier limit reached (HTTP 429)")
+                raise AIError("Gemini free-tier limit reached (HTTP 429)")
             if r.status_code == 404:
-                break          # model not found: try the next model
+                not_found = True
+                break
+            if r.status_code in (401, 403):
+                raise AIError(last)
+        if not not_found and last.startswith("model"):
+            continue
     raise AIError(last)
 
 
@@ -473,9 +537,9 @@ def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="
             msg = client.messages.create(model=model, max_tokens=900, system=SYSTEM_PROMPT,
                                          messages=[{"role": "user", "content": prompt}])
             txt = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
-        resp = json.loads(txt[txt.find("{"): txt.rfind("}") + 1])
+        resp = parse_json_reply(txt)
     except Exception as e:
-        why = str(e) if isinstance(e, AIError) else type(e).__name__
+        why = str(e) if isinstance(e, AIError) else f"{type(e).__name__}: {str(e)[:80]}"
         return {**base, "source": f"Rule-based note (verified): AI call failed ({why})", "ai_prompt": prompt}
     why = validate(resp, res, cat)
     if why:
