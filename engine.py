@@ -36,15 +36,21 @@ IND_LABEL = {"z": "Altman Z″", "m": "Beneish M-score", "accruals": "Accruals /
 PILLAR_LABEL = {"distress": "Distress (Altman Z″)", "earnings": "Earnings quality", "debt": "Debt servicing",
                 "wc": "Working capital"}
 DECISION = {
-    ("Low", "better"): "Renew; consider a higher limit only if need is shown", ("Low", "inline"): "Renew",
-    ("Low", "worse"): "Renew, monitor the weak area",
-    ("Moderate", "better"): "Renew on normal terms", ("Moderate", "inline"): "Renew with standard covenants",
-    ("Moderate", "worse"): "Renew with tighter covenants",
-    ("High", "better"): "Renew with covenants", ("High", "inline"): "Watch-list, cap sector exposure",
-    ("High", "worse"): "Watch-list, reduce exposure",
-    ("Critical", "better"): "Watch-list, no new lending", ("Critical", "inline"): "Do not increase; review sector",
-    ("Critical", "worse"): "Exit / decline renewal",
+    ("Low", "better"): "Proceed with routine renewal review; check need before any limit increase",
+    ("Low", "inline"): "Proceed with routine renewal review",
+    ("Low", "worse"): "Proceed with renewal review; monitor the weak area",
+    ("Moderate", "better"): "Proceed with renewal review on normal terms",
+    ("Moderate", "inline"): "Renewal review with standard covenants",
+    ("Moderate", "worse"): "Renewal review with tighter covenants",
+    ("High", "better"): "Renewal review with added covenants",
+    ("High", "inline"): "Place on watch-list; cap sector exposure",
+    ("High", "worse"): "Place on watch-list; reduce exposure",
+    ("Critical", "better"): "Place on watch-list; no new lending",
+    ("Critical", "inline"): "Escalate: no increase, review sector exposure",
+    ("Critical", "worse"): "Escalate for exit or non-renewal review",
 }
+INSUFFICIENT = "Additional information required"
+LIMIT_CHECK = ("Low", "better")
 # which scored indicators each raw input feeds (used to say whether a missing input matters for the score)
 FIELD_USE = {
     "revenue": ["m", "rec"], "cogs": ["m", "inv"], "sga": ["m"], "depreciation": ["m", "de"], "interest": ["icr"],
@@ -58,6 +64,39 @@ OPTIONAL_USE = {"other_income": "used only for the 'excluding all other income' 
                 "cash": "not used in scoring"}
 
 
+FALLBACK_RULES = {
+    "icr": ("no interest expense reported", "ratio undefined (no interest expense); scored 0 risk points by rule"),
+    "de": ("EBITDA not positive", "ratio undefined (EBITDA before exceptional items not positive); scored 100 risk points by rule"),
+    "cfo_pat": (None, "ratio not meaningful (3-year profit negative or near zero); scored by the cash-flow sign rule"),
+}
+
+
+def indicator_states(entry):
+    """For each scored indicator: calculated / fallback / not assessed, with the reason and the scoring treatment."""
+    i, sub, m = entry["ind"], entry["sub"], entry["ind"]["meta"]
+    val_key = {"z": "z", "m": "m", "accruals": "accruals", "cfo_pat": "cfo_pat", "icr": "icr", "de": "de",
+               "rec": "rec_days", "inv": "inv_days"}
+    out = {}
+    for k in [k for ks in PILLARS.values() for k in ks]:
+        v, r = i.get(val_key[k]), sub.get(k)
+        meta = m.get(val_key[k], {})
+        if v is not None and r is not None:
+            state, why = "calculated", ("estimated inputs" if meta.get("status") == E else "")
+        elif r is not None:
+            state = "fallback"
+            why = FALLBACK_RULES.get(k, (None, "scored by a documented rule"))[1]
+            if k == "cfo_pat":
+                why += f" ({r:.0f} points: 3-year operating cash flow {'positive' if (i.get('cfo_cum3') or 0) > 0 else 'not positive'})"
+        else:
+            state = "not assessed"
+            if k == "m" and i.get("beneish") and not i["beneish"]["reliable"]:
+                why = f"Beneish M not reliable ({i['beneish']['reason']}); excluded and weights rescaled"
+            else:
+                why = (meta.get("basis") or "inputs unavailable") + "; excluded and weights rescaled"
+        out[k] = {"state": state, "value": v, "risk": r, "why": why, "label": IND_LABEL[k]}
+    return out
+
+
 def input_coverage(res):
     """Exact numerator/denominator for the data-coverage tile."""
     d, cur = res["data"], res["cur"]
@@ -69,7 +108,12 @@ def input_coverage(res):
     optional = [k for k in unavailable if not FIELD_USE.get(k)]
     required_missing = [k for k in unavailable if FIELD_USE.get(k)]
     estimated = [k for k in st_ if last(k) == E]
-    return {"n_ind": len(inds), "n_computed": len(computed), "missing_ind": [k for k in inds if k not in computed],
+    states = indicator_states(cur)
+    n_calc = sum(1 for v in states.values() if v["state"] == "calculated")
+    n_fb = sum(1 for v in states.values() if v["state"] == "fallback")
+    return {"states": states, "n_calculated": n_calc, "n_fallback": n_fb, "n_assessed": n_calc + n_fb,
+            "n_not_assessed": len(inds) - n_calc - n_fb,
+            "n_ind": len(inds), "n_computed": len(computed), "missing_ind": [k for k in inds if k not in computed],
             "optional": optional, "optional_why": {k: OPTIONAL_USE.get(k, "not used in scoring") for k in optional},
             "required_missing": required_missing, "estimated": estimated, "weighted": cur["coverage"]}
 
@@ -445,81 +489,146 @@ def cr(x):
     return f"−₹{abs(x):,.0f} cr" if x < 0 else f"₹{x:,.0f} cr"
 
 
-def red_flags(cur, peer_curs, d_has_exc):
-    i, pi = cur["ind"], [p["ind"] for p in peer_curs]
+def _flag_tests(i_own):
+    """For each warning: (usable(ind), breach(ind)) applied with the SAME threshold to the borrower and every peer.
+    `i_own` fixes thresholds that depend on the borrower's own level (e.g. coverage below 1.5x vs below 3.0x)."""
+    def big(i, x):
+        rev, pbt = i.get("revenue") or 0, i.get("pbt")
+        return x is not None and rev > 0 and abs(x) > CONFIG["exc_flag_rev"] * rev and \
+            (pbt is None or abs(x) > CONFIG["exc_flag_pbt"] * abs(pbt or 1))
+    icr_lim = 1.5 if (i_own.get("icr") is not None and i_own["icr"] < 1.5) else 3.0
+    z_lim = 1.1 if (i_own.get("z") is not None and i_own["z"] < 1.1) else 2.6
+    wc = lambda k: (lambda i: i.get(f"{k}_days_cmp") is not None and i.get(f"{k}_days_chg") is not None
+                    and i.get(f"{k}_days_prev") is not None,
+                    lambda i: i[f"{k}_days_chg"] > 0.20 and abs(i[f"{k}_days_cmp"] - i[f"{k}_days_prev"]) >= CONFIG["wc_min_days_change"]
+                    and i[f"{k}_days_cmp"] >= CONFIG["wc_min_days_level"])
+    return {
+        "exceptional": (lambda i: i.get("exceptional") is not None and (i.get("revenue") or 0) > 0,
+                        lambda i: big(i, i["exceptional"]) and i["exceptional"] > 0),
+        "unverified_oi": (lambda i: i.get("other_income") is not None and (i.get("revenue") or 0) > 0,
+                          lambda i: i.get("exceptional") is None and big(i, i["other_income"]) and i["other_income"] > 0),
+        "negative_networth": (lambda i: i.get("book_equity") is not None, lambda i: i["book_equity"] < 0),
+        "core_losses": (lambda i: (i.get("loss_window") or 0) >= 3, lambda i: i["loss_years"] >= 3),
+        "profit_cash": (lambda i: i.get("pat_g") is not None and i.get("cfo_g") is not None,
+                        lambda i: i["pat_g"] > 0 and i["cfo_g"] < -0.15),
+        "cash_conv": (lambda i: i.get("cfo_pat") is not None, lambda i: i["cfo_pat"] < 0.8),
+        "receivables": wc("rec"),
+        "inventory": wc("inv"),
+        "icr": (lambda i: i.get("icr") is not None, lambda i: i["icr"] < icr_lim),
+        "leverage": (lambda i: i.get("de") is not None or i["meta"]["de"]["basis"] == "EBITDA not positive",
+                     lambda i: i.get("de") is None or i["de"] > 4.0),
+        "debt_growth": (lambda i: i.get("debt_g") is not None and i.get("rev_g") is not None,
+                        lambda i: i["debt_g"] > 0.20 and i["rev_g"] < 0.05),
+        "distress": (lambda i: i.get("z") is not None, lambda i: i["z"] < z_lim),
+        "manipulation": (lambda i: i.get("m") is not None, lambda i: i["m"] > -1.78),
+        "accruals": (lambda i: i.get("accruals") is not None, lambda i: i["accruals"] > 0.05),
+    }
+
+
+def peer_check(key, i_own, peer_inds, n_selected):
+    """How many selected peers can be assessed on this warning's indicator for the same period, and how many breach
+    the same threshold. peer_inds: {peer: indicator dict or None (no data for the period)}."""
+    usable, breach = _flag_tests(i_own)[key]
+    assessed = [p for p, i in peer_inds.items() if i is not None and usable(i)]
+    breached = [p for p in assessed if breach(peer_inds[p])]
+    n_a, n_b = len(assessed), len(breached)
+    unavailable = max(0, n_selected - n_a)
+    u_txt = f"; {unavailable} peer{'s' if unavailable != 1 else ''} unavailable" if unavailable else ""
+    if n_selected == 0:
+        text, scope = "No peers selected", "Peer comparison unavailable"
+    elif n_a == 0:
+        text, scope = "Peer comparison unavailable", "Peer comparison unavailable"
+    elif n_b == 0:
+        text = f"0 of {n_a} assessed peer{'s' if n_a != 1 else ''} breach{'es' if n_a == 1 else ''} this threshold{u_txt}"
+        scope = "Only company in the selected group with this warning" if unavailable == 0 else "Not seen in the assessed peers"
+    else:
+        text = f"{n_b} of {n_a} assessed peer{'s' if n_a != 1 else ''} also breach{'es' if n_b == 1 else ''}{u_txt}"
+        scope = "Shared with most assessed peers" if 2 * n_b >= n_a else "Shared with some assessed peers"
+    return {"selected": n_selected, "assessed": n_a, "breach": n_b, "unavailable": unavailable,
+            "assessed_peers": assessed, "breached_by": breached, "text": text, "scope": scope,
+            # escalation treats a warning as borrower-specific unless at least half the assessed peers share it
+            "company_specific": not (n_a > 0 and 2 * n_b >= n_a)}
+
+
+def red_flags(cur, peer_inds, d_has_exc, n_selected=None):
+    """peer_inds: {peer: indicator dict or None}. Each flag carries a traceable peer check (see peer_check)."""
+    if isinstance(peer_inds, list):                      # backwards compatible: list of peer cur dicts
+        peer_inds = {f"peer {k + 1}": p["ind"] for k, p in enumerate(peer_inds)}
+    n_selected = len(peer_inds) if n_selected is None else n_selected
+    i = cur["ind"]
+    pi = [p for p in peer_inds.values() if p is not None]
     vals = lambda k: [p.get(k) for p in pi if p.get(k) is not None]
     med = lambda k: median(vals(k)) if vals(k) else None
     flags = []
 
-    def add(sev, key, text, peer_text, shared, question=None):
+    def add(sev, key, text, peer_text):
+        pc = peer_check(key, i, peer_inds, n_selected)
         flags.append({"severity": sev, "key": key, "event": EVENT[key], "text": text, "peer": peer_text,
-                      "scope": "Shared with peers" if shared else "Company-specific"})
+                      "peer_check": pc, "scope": pc["scope"], "company_specific": pc["company_specific"]})
 
     rev = i["revenue"] or 0
     exc, oi, pbt = i["exceptional"], i["other_income"], i["pbt"]
     big = lambda x: x is not None and rev > 0 and abs(x) > CONFIG["exc_flag_rev"] * rev and (pbt is None or abs(x) > CONFIG["exc_flag_pbt"] * abs(pbt or 1))
     if big(exc) and exc > 0:
         add("high", "exceptional", f"Identified exceptional gain of {cr(exc)} ({exc / rev * 100:.0f}% of revenue); "
-            f"before it, profit before tax is {cr(i['pbt_pre_exc'])}", "", False)
+            f"before it, profit before tax is {cr(i['pbt_pre_exc'])}", "")
     elif not d_has_exc and big(oi) and oi > 0:
         add("medium", "unverified_oi", f"Other income of {cr(oi)} ({oi / rev * 100:.0f}% of revenue) cannot be "
-            "classified as recurring or exceptional from this data", "", False)
+            "classified as recurring or exceptional from this data", "")
     if i["book_equity"] is not None and i["book_equity"] < 0:
-        add("high", "negative_networth", f"Net worth is negative ({cr(i['book_equity'])})", "",
-            any((p.get("book_equity") or 1) < 0 for p in pi))
+        add("high", "negative_networth", f"Net worth is negative ({cr(i['book_equity'])})", "")
     if i["loss_window"] >= 3 and i["loss_years"] >= 3:
-        add("high", "core_losses", "Loss before identified exceptional items in each of the last 3 years", "", False)
+        add("high", "core_losses", "Loss before identified exceptional items in each of the last 3 years", "")
     if i["pat_g"] is not None and i["pat_g"] > 0 and i["cfo_g"] is not None and i["cfo_g"] < -0.15:
-        pc, pp = vals("cfo_g"), vals("pat_g")
-        shared = bool(pc) and median(pc) < -0.15 and bool(pp) and median(pp) > 0
+        pc = vals("cfo_g")
         add("high", "profit_cash", f"Profit {pct(i['pat_g'])} but operating cash flow {pct(i['cfo_g'])}",
-            f"Peer median CFO change {pct(median(pc))}" if pc else "", shared)
+            f"Peer median CFO change {pct(median(pc))}" if pc else "")
     if i["cfo_pat"] is not None and i["cfo_pat"] < 0.8:
         m = med("cfo_pat")
         add("high" if i["cfo_pat"] < 0.5 else "medium", "cash_conv", f"Only {i['cfo_pat']:.2f}× of 3-year profit "
-            "converted to cash", f"Peer median {m:.2f}×" if m is not None else "", m is not None and m < 0.8)
+            "converted to cash", f"Peer median {m:.2f}×" if m is not None else "")
     for k, key, sev, word in (("rec", "receivables", "high", "Receivable"), ("inv", "inventory", "medium", "Inventory")):
         days, chg, prev = i[f"{k}_days_cmp"], i[f"{k}_days_chg"], i[f"{k}_days_prev"]
         if days is not None and chg is not None and chg > 0.20 and abs(days - prev) >= CONFIG["wc_min_days_change"] \
                 and days >= CONFIG["wc_min_days_level"]:
             pch = vals(f"{k}_days_chg")
             pmed = median(pch) if pch else None
-            shared = pmed is not None and pmed > 0.20
             add(sev, key, f"{word} days up from {prev:.0f} to {days:.0f}",
-                f"Peer median change {pct(pmed)}" if pmed is not None else "", shared)
+                f"Peer median change {pct(pmed)}" if pmed is not None else "")
     if i["icr"] is not None and i["icr"] < 3.0:
         m = med("icr")
-        lim = 1.5 if i["icr"] < 1.5 else 3.0
         add("high" if i["icr"] < 1.5 else "medium", "icr", f"Interest coverage {i['icr']:.1f}× before identified "
-            "exceptional items (comfort 3.0×)", f"Peer median {m:.1f}×" if m is not None else "", m is not None and m < lim)
+            "exceptional items (comfort 3.0×)" if i["icr"] >= 1.5 else
+            f"Interest coverage {i['icr']:.1f}× before identified exceptional items (below the 1.5× danger level)",
+            f"Peer median {m:.1f}×" if m is not None else "")
     de_basis = i["meta"]["de"]["basis"]
     if (i["de"] is not None and i["de"] > 4.0) or de_basis == "EBITDA not positive":
         m = med("de")
         txt = "EBITDA before exceptional items is not positive" if i["de"] is None else f"Debt/EBITDA {i['de']:.1f}× (above 4.0×)"
-        add("high", "leverage", txt, f"Peer median {m:.1f}×" if m is not None else "", m is not None and m > 4.0)
+        add("high", "leverage", txt, f"Peer median {m:.1f}×" if m is not None else "")
     if i["debt_g"] is not None and i["debt_g"] > 0.20 and i["rev_g"] is not None and i["rev_g"] < 0.05:
-        add("medium", "debt_growth", f"Borrowings {pct(i['debt_g'])} while revenue {pct(i['rev_g'])}", "", False)
+        add("medium", "debt_growth", f"Borrowings {pct(i['debt_g'])} while revenue {pct(i['rev_g'])}", "")
     if i["z"] is not None:
         est = " (estimated)" if i["meta"]["z"]["status"] == E else ""
         mz = med("z")
         if i["z"] < 1.1:
             add("high", "distress", f"Altman Z″ {i['z']:.2f}{est}: distress zone (below 1.1)",
-                f"Peer median {mz:.2f}" if mz is not None else "", mz is not None and mz < 1.1)
+                f"Peer median {mz:.2f}" if mz is not None else "")
         elif i["z"] < 2.6:
             add("low", "distress", f"Altman Z″ {i['z']:.2f}{est}: grey zone (1.1 to 2.6)",
-                f"Peer median {mz:.2f}" if mz is not None else "", mz is not None and mz < 2.6)
+                f"Peer median {mz:.2f}" if mz is not None else "")
     if i["m"] is not None and i["m"] > -1.78:
         mm = med("m")
         add("high", "manipulation", f"Beneish M {i['m']:.2f}: above the −1.78 warning level",
-            f"Peer median {mm:.2f}" if mm is not None else "", mm is not None and mm > -1.78)
+            f"Peer median {mm:.2f}" if mm is not None else "")
     if i["accruals"] is not None and i["accruals"] > 0.05:
-        add("medium", "accruals", f"Accruals {i['accruals'] * 100:.1f}% of assets: profit ahead of cash", "", False)
+        add("medium", "accruals", f"Accruals {i['accruals'] * 100:.1f}% of assets: profit ahead of cash", "")
     order = {"high": 0, "medium": 1, "low": 2}
     return sorted(flags, key=lambda f: order[f["severity"]])
 
 
 QUESTIONS = {
-    "exceptional": "What gave rise to the exceptional gain, how much of it was received in cash, and could any part of it reverse or recur?",
+    "exceptional": "How much of the exceptional gain was received in cash, and what payments or obligations linked to it are still due?",
     "unverified_oi": "Which items make up this year's other income, and which of them will recur next year?",
     "negative_networth": "What is the plan and timeline to restore positive net worth (equity raise or promoter support)?",
     "core_losses": "When does the business expect to break even before exceptional items, and on what assumptions?",
@@ -528,8 +637,8 @@ QUESTIONS = {
     "receivables": "Provide an updated receivables ageing: how much of the year-end balance has since been collected?",
     "inventory": "Is the additional inventory slow-moving or obsolete stock, or planned stocking?",
     "icr": "How will interest be paid if operating profit falls by a further 20%?",
-    "leverage": "Share the debt maturity profile and refinancing plan for the next 24 months.",
-    "debt_growth": "What did the new borrowings fund, given that revenue has not grown?",
+    "leverage": "Share the debt maturity schedule for the next 24 months and the refinancing plan for each large maturity.",
+    "debt_growth": "What did the new borrowings fund, and what is the maturity and refinancing schedule for them?",
     "distress": "Provide 12-month cash-flow projections and any committed funding or promoter support.",
     "manipulation": "Have revenue-recognition, capitalisation or depreciation policies changed this year?",
     "accruals": "Which non-cash income items drove this year's profit?",
@@ -552,11 +661,13 @@ def _core(name, data, peers, weights=None, exclude=()):
     peer_scores = {p: pc["score"] for p, pc in peer_cur.items() if pc and pc["score"] is not None}
     adequate = len(peer_scores) >= CONFIG["min_peers"]
     peer_med = median(peer_scores.values()) if peer_scores else None
-    flags = red_flags(cur, [pc for pc in peer_cur.values() if pc], cur["ind"]["exceptional"] is not None)
+    peer_inds = {p: (peer_cur[p]["ind"] if peer_cur.get(p) else None) for p in eligible}
+    peer_inds.update({p: None for p, _ in ineligible})
+    flags = red_flags(cur, peer_inds, cur["ind"]["exceptional"] is not None, n_selected=len(peers))
     # ---- override: distinct events, not raw flag counts
     band_base = cur["band_base"]
     band_final, override = band_base, []
-    events = sorted({f["event"] for f in flags if f["severity"] == "high" and f["scope"] == "Company-specific"})
+    events = sorted({f["event"] for f in flags if f["severity"] == "high" and f["company_specific"]})
     ci = cur["ind"]
     if band_final in ("Low", "Moderate") and len(events) >= CONFIG["override_min_events"]:
         band_final = "High"
@@ -579,14 +690,17 @@ def _core(name, data, peers, weights=None, exclude=()):
                              f"missing: {', '.join(miss)}")
     gap = (cur["score"] - peer_med) if (adequate and cur["score"] is not None) else None
     position = None if gap is None else ("better" if gap < -CONFIG["peer_gap"] else "worse" if gap > CONFIG["peer_gap"] else "inline")
+    action_key = None
     if missing_items or band_final is None:
-        action = "Additional information required"
+        action = INSUFFICIENT
         action_note = "; ".join(missing_items) or "score cannot be computed"
     elif not adequate:
-        action = DECISION[(band_final, "inline")]
+        action_key = (band_final, "inline")
+        action = DECISION[action_key]
         action_note = "Absolute review: fewer than two selected peers with comparable data, so no peer adjustment"
     else:
-        action = DECISION[(band_final, position)]
+        action_key = (band_final, position)
+        action = DECISION[action_key]
         action_note = ""
     seen, qs = set(), []
     for f in flags:
@@ -597,7 +711,7 @@ def _core(name, data, peers, weights=None, exclude=()):
         "history": hist, "cur": cur, "prev": prev, "peer_history": peer_hist, "peer_cur": peer_cur,
         "peer_scores": peer_scores, "peer_median": peer_med, "peer_adequate": adequate, "gap": gap,
         "position": position, "flags": flags, "band_base": band_base, "band": band_final, "override": override,
-        "action": action, "action_note": action_note, "questions": qs, "events": events,
+        "action": action, "action_key": action_key, "action_note": action_note, "questions": qs, "events": events,
         "missing_items": missing_items,
     }
 
@@ -697,7 +811,7 @@ def stress(res, cut):
         elif band_f in ("Low", "Moderate"):
             band_f = "High"; why.append("raised to High: negative net worth")
     action1 = res["action"]
-    if res["action"] != "Additional information required":
+    if res["action"] != INSUFFICIENT:
         if res["peer_adequate"] and res["peer_median"] is not None:
             gap1 = score1 - res["peer_median"]
             pos1 = "better" if gap1 < -CONFIG["peer_gap"] else "worse" if gap1 > CONFIG["peer_gap"] else "inline"
@@ -751,7 +865,7 @@ def stress_text(sr):
     return out
 
 
-def analyse(name, data, peers, weights=None, exclude=(), extras=True, peer_reasons=None):
+def analyse(name, data, peers, weights=None, exclude=(), extras=True, peer_reasons=None, peer_levels=None):
     if data[name].get("is_financial"):
         raise ValueError("Banks, NBFCs and insurers are outside this model's scope (they need NPA, capital-adequacy "
                          "and liquidity measures rather than Altman, Beneish and coverage ratios).")
@@ -760,6 +874,11 @@ def analyse(name, data, peers, weights=None, exclude=(), extras=True, peer_reaso
     res["_peer_data"] = {p: data[p] for p in res["peers"]}
     res["all_names"] = list(data)
     res["peer_reasons"] = peer_reasons or {}
+    lv = {p: (peer_levels or {}).get(p, "not checked") for p in res["peers"]}
+    res["peer_levels"] = lv
+    broad = [p for p, v in lv.items() if v == "broad-sector match only"]
+    res["peer_match_note"] = ("broad-sector peers only" if lv and len(broad) == len(lv) else
+                              f"{len(broad)} of {len(lv)} peers are broad-sector matches only" if broad else "")
     res["change"] = score_change(res["cur"], res["prev"])
     if not extras:
         return res

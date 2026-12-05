@@ -65,7 +65,7 @@ def shortlist(target_symbol, target_industry, target_name, universe, limit=80):
 def rank_peers(target, candidates, info, n=3):
     """target / candidates: dicts with Symbol, Company Name, Industry.
     info: {symbol: (yahoo_industry, market_cap_cr, fy_end, yahoo_sector)} with None for unknown values.
-    Returns a ranked list of (symbol, score, reason)."""
+    Returns a ranked list of (symbol, score, reason, match level), closest business activity first."""
     t_ind, t_mc, t_fy, t_sec = info.get(target["Symbol"], (None, None, None, None))
     t_groups = keyword_groups(target["Company Name"])
     ranked = []
@@ -90,8 +90,13 @@ def rank_peers(target, candidates, info, n=3):
             score -= 1.0          # no Yahoo profile: statements are also likely to be missing
         if score <= 0:
             continue
-        ranked.append((c["Symbol"], round(score, 2), "; ".join(bits)))
-    ranked.sort(key=lambda x: (-x[1], x[0]))
+        level = ("close match (same business activity)" if (t_ind and c_ind and t_ind == c_ind) else
+                 "related business (shared business keyword)" if shared else "broad-sector match only")
+        ranked.append((c["Symbol"], round(score, 2), "; ".join(bits), level))
+    # closest business activity first; similarity score breaks ties within a level
+    rank_lv = {"close match (same business activity)": 0, "related business (shared business keyword)": 1,
+               "broad-sector match only": 2}
+    ranked.sort(key=lambda x: (rank_lv[x[3]], -x[1], x[0]))
     if not t_ind and not t_mc:
-        ranked = [(s, sc, r + " · Yahoo profile unavailable, chosen on name and NSE industry") for s, sc, r in ranked]
+        ranked = [(s, sc, r + " · Yahoo profile unavailable, chosen on name and NSE industry", lv) for s, sc, r, lv in ranked]
     return ranked

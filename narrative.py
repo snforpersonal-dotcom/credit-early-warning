@@ -11,7 +11,7 @@ import json
 import re
 from statistics import median
 
-from engine import QUESTIONS, PILLAR_LABEL, E
+from engine import QUESTIONS, PILLAR_LABEL, IND_LABEL, PILLARS, E, INSUFFICIENT, LIMIT_CHECK, input_coverage
 
 DIRECTIONS = {"up", "down", "flat"}
 
@@ -157,12 +157,12 @@ def rule_note(res):
     action = res["action"]
     flags = [f for f in res["flags"] if f["severity"] in ("high", "medium")]
     keys = [f["key"] for f in flags]
-    own = [f for f in flags if f["scope"] == "Company-specific"]
+    own = [f for f in flags if f["company_specific"]]
     main = (own or flags or [None])[0]
     s, question_key = [], None
     peers_txt = "the selected peers"
 
-    if action == "Additional information required":
+    if action == INSUFFICIENT:
         s.append(f"The data available for {y} cannot support a renewal decision: {res['action_note']}.")
         s.append("The score below is shown for reference only and should not be relied on until the missing items are supplied.")
         q = "Please provide audited financial statements for the latest year, including the notes on borrowings, interest and other income."
@@ -277,8 +277,7 @@ def rule_note(res):
         s.append(main["text"] + ".")
         if main["peer"]:
             s.append(main["peer"] + ".")
-    scope = "This pattern is specific to the borrower." if main["scope"] == "Company-specific" else "The selected peers show a similar pattern, so part of this is sector-wide."
-    s.append(scope)
+    s.append(peer_sentence(main))
     bits = [b for b in _healthy_bits(ev, i) if b[0] not in ev.used]
     if bits and k not in ("icr", "leverage", "core_losses"):
         ev.use(bits[0][0]); s.append("On the other side, " + bits[0][1] + ".")
@@ -303,6 +302,10 @@ def rule_note(res):
 
 
 def _finish(ev, res, sentences, question, driver):
+    qq = select_question(res)                        # one question, shared by the first screen, the note and Excel
+    question = qq["text"]
+    if qq["key"] in ("routine", "limit"):
+        ev.use(*[k for k in ("cfo", "cfo_g") if k in ev.items])
     text = " ".join(sentences)
     words = len(text.split())
     if words < 70 and res["peer_median"] is not None and "score" not in ev.used:
@@ -329,7 +332,11 @@ Rules:
 - Use only numbers from the EVIDENCE catalogue, quoted in the same unit and rounded as shown in "display"
   (money as ₹ ... cr, coverage as 2.1×, days as 85 days, changes as +12%).
 - Every number you write must come from an evidence id you list in "evidence_ids".
-- Name only the borrower or "the selected peers"; mention only the periods given.
+- Name only companies in COMPANIES_YOU_MAY_NAME (or say "the selected peers"); list every company you name in
+  "companies". Mention only the periods given.
+- Describe peer comparisons only with the PEER_CHECK wording. Say the borrower is the only company with a warning
+  only when its peer_scope says so; "worse than the peer median" is not the same as "the only company".
+- If an indicator's state is "fallback" or "not assessed", say so rather than quoting a ratio.
 - Describe causes as possibilities ("may be contributing"), never as facts or accusations.
 - If the borrower is healthy, explain why routine monitoring is reasonable.
 - Never argue for a different action than ACTION. Do not propose increasing the facility: a higher limit needs
@@ -340,10 +347,107 @@ Rules:
 
 Return only JSON:
 {"headline": "<the ACTION, verbatim>", "note": "...", "question": "<one question for the borrower>",
- "evidence_ids": ["..."], "claims": [{"evidence_id": "...", "direction": "up|down|flat"}]}"""
+ "evidence_ids": ["..."], "companies": ["..."], "claims": [{"evidence_id": "...", "direction": "up|down|flat"}]}"""
 
 
 NUM = re.compile(r"(?<![A-Za-z0-9.,])[-+−]?\d[\d,]*(?:\.\d+)?")
+
+
+# ---------------------------------------------------------------- company identity (validator)
+FINANCE_ACRONYMS = {"EBIT", "EBITDA", "CFO", "PAT", "PBT", "ICR", "CEWS", "NSE", "BSE", "AGR", "GST", "RBI", "NPA", "NBFC",
+                    "SEBI", "DSCR", "ROE", "ROCE", "CAPEX", "OPEX", "COGS", "SGA", "EPS", "INR", "USD", "EMI", "MSME", "ECB",
+                    "NCD", "IPO", "QIP", "OFS", "ESG", "CARE", "ICRA", "CRISIL", "OIL", "FY", "YOY", "QOQ", "TTM", "LTD",
+                    "CR", "AS", "IND", "GAAP", "IFRS", "WC", "DPD", "SMA", "CP", "LC", "BG", "CC", "OD", "TL", "NAV"}
+AMBIGUOUS_NAMES = {"eternal", "cupid", "nava", "trident", "rites", "astral", "rec", "atul"}
+_UNIVERSE = None
+
+
+def _norm_name(n):
+    w = re.sub(r"[^a-z0-9& ]", " ", str(n).lower().replace("limited", "ltd")).split()
+    return " ".join(x for x in w if x not in ("ltd", "the", "co", "company", "corp", "corporation"))
+
+
+def _norm_sym(t):
+    t = str(t or "").upper().strip()
+    t = re.sub(r"^(NSE|BSE)\s*:\s*", "", t)
+    return re.sub(r"\.(NS|BO)$", "", t)
+
+
+def load_universe(path=None):
+    """[(symbol, company name)] of listed companies used to recognise outside companies. Cached."""
+    global _UNIVERSE
+    if _UNIVERSE is not None and path is None:
+        return _UNIVERSE
+    import csv, os
+    for pth in ([path] if path else ["nifty500.csv", "data/nifty500.csv",
+                                      os.path.join(os.path.dirname(os.path.abspath(__file__)), "nifty500.csv")]):
+        if pth and os.path.exists(pth):
+            with open(pth, newline="", encoding="utf-8") as fh:
+                _UNIVERSE = [(r["Symbol"], r["Company Name"]) for r in csv.DictReader(fh)]
+            return _UNIVERSE
+    _UNIVERSE = []
+    return _UNIVERSE
+
+
+def recognised_companies(res):
+    """The borrower and the peers actually included: names, display names, symbols and variants."""
+    ents = []
+    items = [(res["company"], res["data"])] + [(p, res["_peer_data"].get(p, {})) for p in res["peers"]]
+    for key, d in items:
+        names = {_norm_name(x) for x in (d.get("name"), d.get("display_name"), key) if x}
+        syms = {_norm_sym(x) for x in (d.get("ticker"),) if x}
+        if re.fullmatch(r"[A-Z0-9&-]{2,15}(\.NS|\.BO)?", str(key)):
+            syms.add(_norm_sym(key))
+        names.discard("")
+        ents.append({"key": key, "names": names, "symbols": syms})
+    return ents
+
+
+def resolve_company(ref, res, universe=None):
+    """Returns the analysis entity a reference points to, 'outside' for a known company outside the analysis, or None."""
+    ents = recognised_companies(res)
+    nm, sy = _norm_name(ref), _norm_sym(ref)
+    for e in ents:
+        if nm in e["names"] or sy in e["symbols"] or any(nm and (nm == n or (len(nm.split()) >= 2 and n.startswith(nm + " "))
+                                                          ) for n in e["names"]):
+            return e["key"]
+    for usym, uname in (universe if universe is not None else load_universe()):
+        if sy == _norm_sym(usym) or nm == _norm_name(uname):
+            un = _norm_name(uname)
+            for e in ents:
+                if un in e["names"] or _norm_sym(usym) in e["symbols"]:
+                    return e["key"]
+            return "outside"
+    for other in set(res.get("all_names", [])) - {e["key"] for e in ents}:
+        if nm == _norm_name(other):
+            return "outside"
+    return None
+
+
+def company_mentions(text, res, universe=None):
+    """Companies referred to in free text: exact multi-word names, distinctive single-word names and exchange
+    symbols written in capitals. Ordinary finance acronyms are ignored. Returns [(mention, resolved)]."""
+    uni = universe if universe is not None else load_universe()
+    found = []
+    low = " " + _norm_name(text) + " "
+    for phrase in ("reserve bank of india", "securities and exchange board of india"):
+        low = low.replace(" " + phrase + " ", " ")
+    cands = [(s_, n_) for s_, n_ in uni] + [(None, n_) for n_ in res.get("all_names", [])]
+    for usym, uname in cands:
+        core = _norm_name(uname)
+        if not core:
+            continue
+        if len(core.split()) >= 2:
+            if f" {core} " in low:
+                found.append(uname)
+        elif core not in AMBIGUOUS_NAMES and len(core) >= 4 and re.search(rf"\b{re.escape(core.title())}\b", text):
+            found.append(uname)
+    syms = {_norm_sym(s_) for s_, _ in uni}
+    for tok in re.findall(r"\b[A-Z][A-Z0-9&]{2,14}(?:\.NS|\.BO)?\b", text):
+        t = _norm_sym(tok)
+        if t in syms and t not in FINANCE_ACRONYMS:
+            found.append(tok)
+    return [(m, resolve_company(m, res, uni)) for m in dict.fromkeys(found)]
 
 
 def _numbers(text):
@@ -357,7 +461,7 @@ def _numbers(text):
     return out
 
 
-def validate(resp, res, cat):
+def validate(resp, res, cat, universe=None):
     """Returns '' if the AI response is acceptable, otherwise the reason."""
     try:
         headline, note, q = resp["headline"], resp["note"], resp["question"]
@@ -383,10 +487,28 @@ def validate(resp, res, cat):
     for fy in re.findall(r"FY\d{2}", note + " " + q):
         if fy not in years:
             return f"mentions period {fy} not in the evidence"
-    known = set(res.get("all_names", [])) - {res["data"]["name"]} - set(res["peers"])
-    for nm in known:
-        if nm and nm.split()[0].lower() in (note + q).lower() and len(nm.split()[0]) > 3:
-            return f"mentions a company outside the analysis ({nm})"
+    # company references: structured list first, then a scan of the text for known companies and symbols
+    for ref in resp.get("companies", []) or []:
+        if str(ref).strip().lower() in ("the selected peers", "selected peers", "peers", "the borrower"):
+            continue
+        if resolve_company(ref, res, universe) in (None, "outside"):
+            return f"mentions a company outside the analysis ({ref})"
+    for ment, who in company_mentions(note + " " + q, res, universe):
+        if who == "outside":
+            return f"mentions a company outside the analysis ({ment})"
+    # peer claims must match the traceable peer checks
+    flagged = [f for f in res["flags"] if f["severity"] in ("high", "medium")]
+    text_all = note + " " + q
+    if re.search(r"\bonly (company|borrower|one)\b|\bunique\b|\bunlike (all|any) (of )?(the )?(selected )?peers\b|"
+                 r"\bnone of the (selected |assessed )?peers\b", text_all, re.I):
+        if not any(f["peer_check"]["breach"] == 0 and f["peer_check"]["assessed"] > 0 for f in flagged):
+            return "claims the borrower is unique, but no warning is unique among the assessed peers"
+        if re.search(r"\bonly (company|borrower|one)\b|\bunique\b", text_all, re.I) and \
+                not any(f["peer_check"]["scope"].startswith("Only company") for f in flagged):
+            return "claims the borrower is the only company with a warning, but not every peer could be assessed"
+    if re.search(r"\b(peers|sector) (also|likewise|similarly) (show|breach|have|face)", text_all, re.I) and \
+            not any(f["peer_check"]["breach"] > 0 for f in res["flags"]):
+        return "says peers share a warning, but no assessed peer breaches the same threshold"
     for val, tail in _numbers(note + " " + q):
         ok = False
         for it in cited:
@@ -423,6 +545,7 @@ GEMINI_SCHEMA = {
     "properties": {
         "headline": {"type": "STRING"}, "note": {"type": "STRING"}, "question": {"type": "STRING"},
         "evidence_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+        "companies": {"type": "ARRAY", "items": {"type": "STRING"}},
         "claims": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": {
             "evidence_id": {"type": "STRING"}, "direction": {"type": "STRING"}}}},
     },
@@ -520,14 +643,18 @@ def _gemini_call(api_key, model, prompt):
     raise AIError(last)
 
 
-def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="anthropic"):
+def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="anthropic", universe=None):
     base = rule_note(res)
     cat = base["catalogue"]
     if not api_key and client is None:
         return {**base, "source": "Rule-based note (verified): AI not configured on this server", "ai_prompt": None}
     payload = {"ACTION": res["action"], "company": res["data"]["name"], "period": res["year"],
                "EVIDENCE": [{**v, "display": _display(v)} for v in cat.values()],
-               "flags": [{"text": f["text"], "scope": f["scope"], "severity": f["severity"]} for f in res["flags"]],
+               "flags": [{"text": f["text"], "severity": f["severity"], "PEER_CHECK": f["peer_check"]["text"],
+                          "peer_scope": f["peer_check"]["scope"]} for f in res["flags"]],
+               "INDICATORS": {IND_LABEL[k]: {"state": v["state"], "note": v["why"]} for k, v in input_coverage(res)["states"].items()},
+               "COMPANIES_YOU_MAY_NAME": [e["key"] for e in recognised_companies(res)],
+               "QUESTION": base["question"],
                "draft_note_for_reference": base["note"]}
     prompt = json.dumps(payload, indent=1, default=str)
     try:
@@ -544,11 +671,11 @@ def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="
     except Exception as e:
         why = str(e) if isinstance(e, AIError) else f"{type(e).__name__}: {str(e)[:80]}"
         return {**base, "source": f"Rule-based note (verified): AI call failed ({why})", "ai_prompt": prompt}
-    why = validate(resp, res, cat)
+    why = validate(resp, res, cat, universe)
     if why:
         return {**base, "source": f"Rule-based note (verified): AI response rejected - {why}", "ai_prompt": prompt,
                 "ai_rejected": resp}
-    return {"headline": res["action"], "note": resp["note"].strip(), "question": resp["question"].strip(),
+    return {"headline": res["action"], "note": resp["note"].strip(), "question": base["question"],
             "driver": base["driver"], "evidence": [cat[x] for x in resp.get("evidence_ids", []) if x in cat],
             "catalogue": cat, "source": f"AI model ({model}), validated against the calculations",
             "words": len(resp["note"].split()), "ai_prompt": prompt}
@@ -569,74 +696,131 @@ def _display(it):
     return f"{v:.2f}"
 
 
-# ---------------------------------------------------------------- three-sentence decision summary
-def _crore(v):
-    return f"₹{abs(v):,.0f} crore"
+# ---------------------------------------------------------------- first screen: headline, explanation, question
+FLAG_LABEL = {"exceptional": "exceptional gain", "unverified_oi": "unclassified other income", "negative_networth": "negative net worth",
+              "core_losses": "repeated core losses", "profit_cash": "profit-to-cash gap", "cash_conv": "weak cash conversion",
+              "receivables": "slower collections", "inventory": "inventory build-up", "icr": "low interest coverage",
+              "leverage": "high leverage", "debt_growth": "borrowing growth", "distress": "Altman Z″ distress",
+              "manipulation": "Beneish M warning", "accruals": "high accruals"}
+
+
+def peer_sentence(flag):
+    """Plain wording of a flag's peer check; never claims more than the counts support."""
+    pc = flag["peer_check"]
+    lab = FLAG_LABEL.get(flag["key"], flag["key"])
+    if pc["assessed"] == 0:
+        return f"Peer comparison unavailable for the {lab} warning."
+    if pc["scope"].startswith("Only company"):
+        return f"No other company in the selected group shows the {lab} warning ({pc['text']})."
+    return f"Peer check on the {lab} warning: {pc['text']}."
+
+
+def main_flag(res):
+    flags = [f for f in res["flags"] if f["severity"] in ("high", "medium")]
+    own = [f for f in flags if f["company_specific"]]
+    return (own or flags or [None])[0]
+
+
+def _ind_text(k, st):
+    v = st["value"]
+    if st["state"] == "fallback":
+        return f"{IND_LABEL[k]} undefined, scored by rule"
+    if v is None:
+        return IND_LABEL[k]
+    f = {"z": lambda x: f"{x:.2f}", "m": lambda x: f"{x:.2f}", "accruals": lambda x: f"{x * 100:.1f}% of assets",
+         "cfo_pat": lambda x: f"{x:.2f}×", "icr": lambda x: f"{x:.1f}×", "de": lambda x: f"{x:.1f}×",
+         "rec": lambda x: f"{x:.0f}", "inv": lambda x: f"{x:.0f}"}[k](v)
+    return f"{IND_LABEL[k]} {f.replace('-', '−')}" + (", estimated" if st["why"] == "estimated inputs" else "")
+
+
+def select_question(res):
+    """One borrower question, chosen from the strongest unresolved issue in the evidence."""
+    i = res["cur"]["ind"]
+    if res["action"] == INSUFFICIENT:
+        return {"key": "missing", "text": "Please provide audited statements for the latest year, including the notes on "
+                                          "borrowings, interest and other income."}
+    m = main_flag(res)
+    if m is not None:
+        k = m["key"]
+        if k == "receivables":
+            sector = m["peer_check"]["breach"] > 0 and 2 * m["peer_check"]["breach"] >= m["peer_check"]["assessed"]
+            return {"key": k, "text": "Provide the receivables ageing at the year-end and the amounts received since then"
+                                      + ("; how will working capital be funded if the slower cycle seen across peers persists?"
+                                         if sector else "; which customers account for the increase?")}
+        if k == "exceptional":
+            return {"key": k, "text": "How much of the exceptional gain was received in cash, and what payments or "
+                                      "obligations linked to it are still due?"}
+        if k in ("leverage", "debt_growth"):
+            return {"key": k, "text": "Share the debt maturity schedule for the next 24 months and the refinancing plan "
+                                      "for each large maturity."}
+        if k == "distress" and i["meta"]["z"]["status"] == E and (res.get("z_check") or {}).get("changes"):
+            return {"key": "z_estimated", "text": "Please provide the schedule of current assets and current liabilities, "
+                                                  "so working capital can be measured directly rather than estimated."}
+        return {"key": k, "text": QUESTIONS[k]}
+    low = [f for f in res["flags"] if f["severity"] == "low"]
+    if low and low[0]["key"] == "distress" and i["meta"]["z"]["status"] == E and (res.get("z_check") or {}).get("changes"):
+        return {"key": "z_estimated", "text": "Please provide the schedule of current assets and current liabilities, so "
+                                              "working capital can be measured directly rather than estimated."}
+    lead = "What supports continued cash generation over the next year"
+    if i.get("cfo_g") is not None and i.get("cfo") is not None:
+        if i["cfo_g"] >= 0:
+            lead = (f"Operating cash flow rose {i['cfo_g'] * 100:.0f}% to ₹{i['cfo']:,.0f} crore; what supports "
+                    "continued cash generation over the next year")
+        else:
+            lead = f"What explains the {abs(i['cfo_g']) * 100:.0f}% fall in operating cash flow to ₹{i['cfo']:,.0f} crore"
+    if res.get("action_key") == LIMIT_CHECK:
+        return {"key": "limit", "text": f"{lead}, and if a larger facility is sought, what is the funding need, "
+                                        "current utilisation and repayment record?"}
+    return {"key": "routine", "text": f"{lead}?"}
+
+
+def decision_brief(res):
+    """Headline (next credit-review action), two or three sentences and one question. Python only."""
+    cur, i, y = res["cur"], res["cur"]["ind"], res["year"]
+    py = res["prev"]["year"] if res["prev"] else None
+    q = select_question(res)
+    if res["action"] == INSUFFICIENT:
+        return {"headline": res["action"], "sentences": [f"The {y} data cannot support a decision: {res['action_note']}.",
+                                                         "The score is shown for reference only."], "question": q}
+    cov = input_coverage(res)
+    st = cov["states"]
+    s = []
+    # 1. why the borrower is in its band
+    if res["override"]:
+        s.append(f"CEWS {cur['score']:.0f} alone falls in the {res['band_base']} band; the band was raised to "
+                 f"{res['band']} by override ({'; '.join(o.split(': ', 1)[-1] for o in res['override'])}).")
+    elif cur["score"] < 0.5:
+        s.append(f"CEWS {cur['score']:.0f} places it in the {res['band']} band: none of the {cov['n_assessed']} assessed "
+                 "indicators added risk points.")
+    else:
+        contrib = {p: cur["pillars"][p] * cur["eff_pillar_w"][p] for p in PILLARS if cur["pillars"][p] is not None}
+        top = max(contrib, key=contrib.get)
+        worst = max((k for k in PILLARS[top] if st[k]["risk"] is not None), key=lambda k: st[k]["risk"])
+        s.append(f"CEWS {cur['score']:.0f} places it in the {res['band']} band; the largest contribution is "
+                 f"{PILLAR_LABEL[top].split(' (')[0].lower()} ({_ind_text(worst, st[worst])}).")
+    # 2. what moved the score since the previous comparable year
+    ch = res.get("change")
+    if ch:
+        if abs(ch["total"]) < 0.5:
+            s.append(f"The score is broadly unchanged from {py}.")
+        else:
+            moves = [(PILLAR_LABEL[r["pillar"]].split(" (")[0].lower(), r["change"]) for r in ch["rows"]]
+            moves.append(("the trend penalty", ch["penalty_change"]))
+            same = [m for m in moves if (m[1] < 0) == (ch["total"] < 0) and abs(m[1]) >= 0.05]
+            lab, val = max(same or moves, key=lambda m: abs(m[1]))
+            s.append(f"Since {py} the score {'fell' if ch['total'] < 0 else 'rose'} {abs(ch['total']):.1f} points, "
+                     f"mostly from {lab} ({val:+.1f})".replace("-", "−") + ".")
+    # 3. context only when it adds something: the main warning's peer check, or a clear peer gap
+    m = main_flag(res)
+    if m is not None:
+        s.append(peer_sentence(m))
+    elif res["peer_adequate"] and res["position"] in ("better", "worse"):
+        broad = res.get("peer_match_note")
+        s.append(f"It scores {abs(res['gap']):.0f} points {'below' if res['position'] == 'better' else 'above'} the "
+                 f"selected peers' median" + (f" ({broad})." if broad else "."))
+    return {"headline": res["action"], "sentences": s[:3], "question": q}
 
 
 def decision_summary(res, rule=None):
-    """Action, strongest reason and next check, in three sentences. Python only; every figure comes from `res`."""
-    rule = rule or rule_note(res)
-    i, y = res["cur"]["ind"], res["year"]
-    py = res["prev"]["year"] if res["prev"] else None
-    out = []
-    if res["action"] == "Additional information required":
-        return [f"The {y} data cannot support a renewal decision: {res['action_note']}.",
-                "The score is shown for reference only.",
-                "Obtain the latest audited statements, including the notes on borrowings, interest and other income."]
-    flags = [f for f in res["flags"] if f["severity"] in ("high", "medium")]
-    own = [f for f in flags if f["scope"] == "Company-specific"]
-    main = (own or flags or [None])[0]
-    # 1. strongest reason
-    if main is None:
-        bits = []
-        if i.get("cfo_g") is not None and i.get("cfo") is not None:
-            bits.append(f"operating cash flow {'rose' if i['cfo_g'] >= 0 else 'fell'} {abs(i['cfo_g']) * 100:.0f}% to {_crore(i['cfo'])}")
-        if i.get("debt_g") is not None:
-            bits.append("borrowings were broadly unchanged" if abs(i["debt_g"]) < 0.005 else
-                        f"borrowings {'fell' if i['debt_g'] < 0 else 'rose'} {abs(i['debt_g']) * 100:.0f}%")
-        if i.get("icr") is not None:
-            bits.append(f"adjusted interest cover was {i['icr']:.1f}×")
-        elif i.get("cfo_pat") is not None:
-            bits.append(f"three-year operating cash flow was {i['cfo_pat']:.1f}× profit")
-        if bits:
-            out.append(f"{y} " + (", ".join(bits[:-1]) + ", and " + bits[-1] if len(bits) > 1 else bits[0]) + ".")
-        else:
-            out.append(f"No warning thresholds were crossed in {y}.")
-    else:
-        same = "the selected peers do not show the same pattern" if main["scope"] == "Company-specific" \
-            else "the selected peers show the same pattern, so it looks sector-wide"
-        out.append(f"Main concern: {main['text']}; {same}.")
-    # 2. what moved the score
-    ch = res.get("change")
-    if not ch:
-        out.append("There is no comparable prior year, so the change in CEWS is not assessed.")
-    elif abs(ch["total"]) < 0.5:
-        out.append(f"CEWS was broadly unchanged from {py} ({res['cur']['score']:.0f}).")
-    else:
-        rows = sorted(ch["rows"], key=lambda r: -abs(r["change"]))
-        top = rows[0]
-        word = "improvement" if ch["total"] < 0 else "deterioration"
-        lab = PILLAR_LABEL[top["pillar"]].split(" (")[0].lower().replace(" ", "-") if top["pillar"] == "earnings" else PILLAR_LABEL[top["pillar"]].split(" (")[0].lower()
-        same_dir = (top["change"] < 0) == (ch["total"] < 0)
-        if same_dir and abs(top["change"]) >= 0.8 * abs(ch["total"]):
-            out.append(f"The {lab} pillar accounted for the {abs(ch['total']):.1f}-point {word} in CEWS.")
-        elif same_dir:
-            out.append(f"The {lab} pillar contributed most ({abs(top['change']):.1f} of the {abs(ch['total']):.1f}-point {word} in CEWS).")
-        else:
-            out.append(f"CEWS moved {abs(ch['total']):.1f} points ({word}); the largest single move was {lab} "
-                       f"({top['change']:+.1f}).")
-    # 3. next check
-    when = "Before deciding" if res["band"] in ("High", "Critical") else "Before renewal"
-    if res["action"] == "Renew; consider a higher limit only if need is shown" and main is None:
-        what = "the improvement in cash generation" if (i.get("cfo_g") or 0) > 0 else "current performance"
-        out.append(f"Before considering a higher limit, check current utilisation and whether {what} is sustainable.")
-    elif main is None and res.get("position") == "worse" and res.get("gap") is not None:
-        out.append(f"It scores {res['gap']:.0f} points above the selected peers' median, so before renewal ask the borrower: "
-                   + rule["question"])
-    elif main is None:
-        out.append("Before renewal, confirm there have been no material changes since the year-end, such as new borrowing "
-                   "or the loss of a large customer.")
-    else:
-        out.append(f"{when}, ask the borrower: " + rule["question"])
-    return out
+    """Backward-compatible: the brief's sentences."""
+    return decision_brief(res)["sentences"]

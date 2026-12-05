@@ -10,8 +10,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import analyse, stress, stress_text, input_coverage, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
-from narrative import ai_note, rule_note, decision_summary
+from engine import analyse, stress, stress_text, input_coverage, indicator_states, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
+from narrative import ai_note, rule_note, decision_brief
 from excel_export import build_excel
 from screener_reader import read_screener, ScreenerFormatError
 
@@ -33,6 +33,7 @@ st.markdown(f"""<style>
 .bu {{ background:#fff; border:1px solid {LINE}; border-radius:10px; padding:6px 10px; min-width:72px; }}
 .bv {{ font-weight:700; font-size:16px; }}
 .arrow {{ color:{MUTE}; }}
+.chip {{ display:inline-block; font-size:11px; background:#fff; border:1px solid {LINE}; border-radius:8px; padding:0 6px; color:{MUTE}; }}
 details.explain {{ margin-top:10px; background:rgba(255,255,255,.45); border-radius:10px; padding:8px 12px; }}
 details.explain summary {{ cursor:pointer; font-weight:700; color:{INK}; }}
 @media (min-width: 900px) {{ .eqh {{ min-height:372px; box-sizing:border-box; }} }}
@@ -133,9 +134,10 @@ def auto_peers(symbol, industry, cname, n=3):
     with ThreadPoolExecutor(max_workers=8) as ex:
         info = dict(zip(syms, ex.map(yinfo, syms)))
     ranked = rank_peers(target, cands, info, n)
-    chosen = {p: f"{r} · similarity {sc:.1f}" for p, sc, r in ranked[:n]}
-    backups = [(p, f"{r} · similarity {sc:.1f}") for p, sc, r in ranked[n:n + 4]]
-    return chosen, backups
+    chosen = {p: f"{r} · similarity {sc:.1f}" for p, sc, r, lv in ranked[:n]}
+    levels = {p: lv for p, sc, r, lv in ranked[:n + 4]}
+    backups = [(p, f"{r} · similarity {sc:.1f}") for p, sc, r, lv in ranked[n:n + 4]]
+    return chosen, backups, levels
 
 
 def basis_html(b):
@@ -163,13 +165,19 @@ def ai_config():
     return None, None, None
 
 
-def run_analysis(target, data, peers, reasons):
-    res = analyse(target, data, peers, peer_reasons=reasons)
+@st.cache_data(show_spinner=False)
+def universe():
+    df = nse_list()
+    return list(zip(df["Symbol"], df["Company Name"]))
+
+
+def run_analysis(target, data, peers, reasons, levels=None):
+    res = analyse(target, data, peers, peer_reasons=reasons, peer_levels=levels)
     calls = st.session_state.get("ai_calls", 0)
     key, model, provider = ai_config()
     if calls >= MAX_AI_CALLS:
         key = None
-    note = ai_note(res, key, model=model or "claude-haiku-5-5", provider=provider or "anthropic")
+    note = ai_note(res, key, model=model or "claude-haiku-5-5", provider=provider or "anthropic", universe=universe())
     if key:
         st.session_state["ai_calls"] = calls + 1
     return {"res": res, "note": note}
@@ -202,12 +210,18 @@ if mode.startswith("Search"):
         st.error(f"{cname} is a bank, NBFC or insurer. These are outside the model's scope: they need NPA, capital-adequacy "
                  "and liquidity measures rather than Altman, Beneish and coverage ratios.")
     with st.spinner("Finding comparable peers…"):
-        reasons, backups = auto_peers(sym, industry, cname) if not excluded else ({}, [])
+        reasons, backups, levels = auto_peers(sym, industry, cname) if not excluded else ({}, [], {})
     options = df[(df["Industry"] != FIN) & (df["Symbol"] != sym)]["Symbol"].tolist()
     peer_syms = st.multiselect("Selected peers (2-3; edit freely)", options, default=[p for p in reasons if p in options],
                                max_selections=3)
     c3.write(""); c3.write("")
     go_btn = c3.button("Analyse", type="primary", use_container_width=True, disabled=excluded)
+    sel_key = ("live", sym, tuple(peer_syms))
+    old = st.session_state.get("view")
+    if old and old.get("key") != sel_key and not go_btn and not st.session_state.get("error"):
+        # selection changed: drop the previous company's figures and note instead of showing them under a new name
+        st.session_state.pop("view", None)
+        st.session_state.pop("warn", None)
     if go_btn and not excluded:
         data, errors = {}, []
         with st.spinner(f"Fetching {sym} and peers from Yahoo Finance…"):
@@ -241,10 +255,13 @@ if mode.startswith("Search"):
                 st.session_state.pop("warn", None)
             peers = [p for p in peer_syms if p in data]
             rs = {p: reasons.get(p, "added by the analyst") for p in peers}
+            lv = {p: levels.get(p, "analyst choice (similarity not checked)") if p in reasons else "analyst choice (similarity not checked)"
+                  for p in peers}
             for k in data:
                 data[k]["ticker"] = k
             try:
-                st.session_state["view"] = run_analysis(sym, data, peers, rs)
+                st.session_state["view"] = run_analysis(sym, data, peers, rs, lv)
+                st.session_state["view"]["key"] = sel_key
             except Exception as e:
                 st.session_state["error"] = f"Could not analyse {sym}: {e}"
 else:
@@ -265,17 +282,28 @@ else:
         if data:
             target = c4.selectbox("Company to assess", list(data))
             peers = [n for n in data if n != target][:3]
-            key = (tuple(sorted(data)), target, basis, sector)
+            key = (tuple(sorted((f.name, f.size) for f in files)), target, basis, sector)
             if st.session_state.get("upload_key") != key:
+                st.session_state.pop("view", None)          # never show the previous company's note for new files
                 if data[target].get("is_financial"):
                     st.session_state["error"] = (f"{target} looks like a bank, NBFC or insurer, which is outside the model's scope.")
                 else:
                     try:
-                        st.session_state["view"] = run_analysis(target, data, peers, {p: "uploaded by the analyst" for p in peers})
+                        st.session_state["view"] = run_analysis(
+                            target, data, peers, {p: "uploaded file" for p in peers},
+                            {p: "uploaded (similarity not checked)" for p in peers})
+                        st.session_state["view"]["key"] = ("upload",) + key
                         st.session_state.pop("error", None)
                     except Exception as e:
                         st.session_state["error"] = f"Could not analyse {target}: {e}"
                 st.session_state["upload_key"] = key
+        else:
+            st.session_state.pop("view", None)
+            st.session_state.pop("upload_key", None)
+    else:
+        if (st.session_state.get("view") or {}).get("key", ("",))[0] == "upload":
+            st.session_state.pop("view", None)
+            st.session_state.pop("upload_key", None)
 
 view = st.session_state.get("view")
 if st.session_state.get("error"):
@@ -286,7 +314,7 @@ if st.session_state.get("error"):
 if st.session_state.get("warn") and view:
     st.caption(st.session_state["warn"])
 if not view:
-    st.info("Pick a company and press Analyse, or upload Screener files. Peers are chosen from the same industry and can be edited.")
+    st.info("Pick a company and press Analyse, or upload Screener files. Peers are chosen by closest business activity and can be edited.")
     st.stop()
 
 res, note = view["res"], view["note"]
@@ -317,39 +345,40 @@ else:
     chg_v, chg_c, chg_k = "n/a", MUTE, "no comparable prior year"
 if res["peer_adequate"]:
     peer_v = f"{res['peer_median']:.0f}"
-    peer_k = f"median of {len(res['peer_scores'])} selected peers · gap {res['gap']:+.0f} ({res['position']})"
+    peer_k = f"median of {len(res['peer_scores'])} selected peers · gap {res['gap']:+.0f} ({res['position']})" + \
+        (f" · {res['peer_match_note']}" if res.get("peer_match_note") else "")
 else:
     peer_v, peer_k = "n/a", "fewer than two selected peers with comparable data"
 cov = input_coverage(res)
 NICE = lambda k: k.replace("_", " ")
-cov_big = f"{cov['n_computed']} / {cov['n_ind']}"
-if not cov["required_missing"] and not cov["missing_ind"]:
-    cov_k = "All required scoring inputs available"
-    if cov["optional"]:
-        cov_k += (f" · {len(cov['optional'])} optional field{'s' if len(cov['optional']) > 1 else ''} unavailable ("
-                  + "; ".join(f"{NICE(k)}: {cov['optional_why'][k]}" for k in cov["optional"]) + ")")
-else:
-    miss = [IND_LABEL[k] for k in cov["missing_ind"]]
-    cov_k = (f"Not computed: {', '.join(miss)} · " if miss else "") + \
-            (f"missing inputs: {', '.join(NICE(k) for k in cov['required_missing'])} · " if cov["required_missing"] else "") + \
-            f"weighted coverage {cov['weighted'] * 100:.0f}% (weights rescaled)"
-if cov["estimated"]:
-    cov_k += f" · {len(cov['estimated'])} inputs estimated" + (" (incl. Altman Z″ lines)" if ind["meta"]["z"]["status"] == E else "")
+cov_big = f"{cov['n_assessed']} / {cov['n_ind']}"
+parts = [f"{cov['n_calculated']} calculated", f"{cov['n_fallback']} fallback"]
+if cov["n_not_assessed"]:
+    parts.append(f"{cov['n_not_assessed']} not assessed (weights rescaled)")
+cov_k = " · ".join(parts)
+fb = [f"{v['label']}: {v['why']}" for v in cov["states"].values() if v["state"] == "fallback"]
+na = [f"{v['label']}: {v['why']}" for v in cov["states"].values() if v["state"] == "not assessed"]
+cov_detail = "".join(f"<div class='k'>{escape(x)}</div>" for x in fb + na)
+opt = ""
+if cov["optional"]:
+    opt = ("<div class='k'>Optional, no effect on the score: " + escape("; ".join(f"{NICE(k)} unavailable ({cov['optional_why'][k]})"
+                                                                              for k in cov["optional"])) + "</div>")
+est = f"<div class='k'>{len(cov['estimated'])} inputs estimated" + (" (incl. Altman Z″ lines)" if ind["meta"]["z"]["status"] == E else "") \
+    + "</div>" if cov["estimated"] else ""
 action_note = f"<div class='k' style='color:#5A2A08;margin-top:6px'>{escape(res['action_note'])}</div>" if res["action_note"] else ""
-summary = decision_summary(res, view.get("rule") or rule_note(res))
-summary_html = " ".join(escape(x) for x in summary)
+brief = decision_brief(res)
+summary_html = " ".join(escape(x) for x in brief["sentences"])
 st.markdown(f"""<div class="decide">
 <div class="action">
-  <div class="k" style="color:#5A2A08">Proposed action for {escape(res['year'])} renewal</div>
-  <div class="h">{escape(res['action'])}</div>{action_note}
+  <div class="k" style="color:#5A2A08">Next credit-review action for the {escape(res['year'])} renewal</div>
+  <div class="h">{escape(brief['headline'])}</div>{action_note}
   <div style="font-size:16px;line-height:1.6">{summary_html}</div>
+  <div class="ask"><div class="k" style="font-weight:700;color:{INK}">Ask the borrower</div>
+  <div style="font-size:15px;margin-top:2px">{escape(brief['question']['text'])}</div></div>
   <details class="explain"><summary>Explain this recommendation</summary>
     <div style="font-size:15px;line-height:1.6;margin-top:6px">{escape(note['note'])}</div>
-    <div class="ask"><div class="k" style="font-weight:700;color:{INK}">Question for the borrower</div>
-    <div style="font-size:15px;margin-top:2px">{escape(note['question'])}</div></div>
     <div class="k" style="color:#5A2A08;margin-top:6px">{escape(note['source'])}</div>
   </details>
-  <div class="k" style="color:#5A2A08;margin-top:8px">Summary calculated from the figures below · detailed note: {escape(note['source'].split(':')[0].split(',')[0])}</div>
 </div>
 <div class="tiles">
   <div class="tile" style="grid-column:span 2"><div class="k">Final CEWS (0 = lowest modelled concern, 100 = highest)</div>
@@ -357,8 +386,8 @@ st.markdown(f"""<div class="decide">
     <div class="k">{escape(build)} · base band {escape(res['band_base'] or 'n/a')}{ovr}</div></div>
   <div class="tile"><div class="k">Change</div><div class="big" style="color:{chg_c}">{chg_v}</div><div class="k">{escape(chg_k)}</div></div>
   <div class="tile"><div class="k">Peer benchmark</div><div class="big">{peer_v}</div><div class="k">{escape(peer_k)}</div></div>
-  <div class="tile" style="grid-column:span 2"><div class="k">Data coverage: scored indicators computed</div><div class="big">{cov_big}</div>
-    <div class="k">{escape(cov_k)}</div></div>
+  <div class="tile" style="grid-column:span 2"><div class="k">Data coverage: indicators assessed</div><div class="big">{cov_big}</div>
+    <div class="k">{escape(cov_k)}</div>{cov_detail}{opt}{est}</div>
 </div></div>""", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- score: trend, build-up and change
@@ -416,20 +445,30 @@ COLS = [("z", "Altman Z″", "z", lambda v: f_num(v)), ("m", "Beneish M", "m", l
         ("de", "Debt/EBITDA*", "de", f_x), ("rec_days", "Receivable days", "rec", f_days), ("inv_days", "Inventory days", "inv", f_days)]
 
 
-def heat_cell(risk, txt, status):
+def heat_cell(risk, txt, status, why=""):
+    tip = f" title='{escape(why, quote=True)}'" if why else ""
+    sub = f"<div style='font-size:10.5px;line-height:1.2;opacity:.85'>{escape(why)}</div>" if why else ""
     if risk is None:
-        return f"<td style='background:#EDE3DA;color:{MUTE}'>{txt}</td>"
+        return f"<td style='background:#EDE3DA;color:{MUTE}'{tip}>{txt}{sub}</td>"
     for cut, bg, fg in HEAT:
         if risk < cut:
             mark = " ᵉ" if status == E else ""
-            return f"<td style='background:{bg};color:{fg}'>{txt}{mark}</td>"
+            return f"<td style='background:{bg};color:{fg}'{tip}>{txt}{mark}{sub}</td>"
+
+
+SHORT_WHY = {"icr": "no interest expense: 0 risk points by rule", "de": "EBITDA ≤ 0: 100 risk points by rule",
+             "cfo_pat": "profit ≈ 0 or negative: scored by cash-flow sign"}
 
 
 def heat_row(label, entry, bold):
     i = entry["ind"]
+    stt = indicator_states(entry)
     cells = f"<td class='n' style='font-weight:{700 if bold else 400}'>{escape(label)}</td>"
     for k, _, sk, f in COLS:
-        cells += heat_cell(entry["sub"].get(sk), f(i.get(k)), i["meta"].get(k, i["meta"].get(f"{k}_days", {})).get("status"))
+        sv = stt[sk]
+        why = SHORT_WHY.get(sk, "scored by rule") if sv["state"] == "fallback" else \
+            ("not assessed: " + sv["why"].split(";")[0]) if sv["state"] == "not assessed" else ""
+        cells += heat_cell(entry["sub"].get(sk), f(i.get(k)), i["meta"].get(k, i["meta"].get(f"{k}_days", {})).get("status"), why)
     sc = entry["score"]
     bg = "#4D7C5A" if sc is not None and sc < 30 else "#C2410C" if sc is not None and sc < 70 else "#9F1239"
     cells += f"<td style='background:{bg};color:#fff;font-weight:700'>{'n/a' if sc is None else f'{sc:.0f}'}</td>"
@@ -440,7 +479,9 @@ body = heat_row(name, cur, True) + "".join(heat_row(p, res["peer_cur"][p], False
 st.markdown(f"<div class='panel scroll'><h3>Risk heat-map, {res['year']}</h3><table class='heat'><thead><tr><th style='text-align:left'>"
             f"Company</th>{''.join(f'<th>{c[1]}</th>' for c in COLS)}<th>CEWS</th></tr></thead><tbody>{body}</tbody></table>"
             "<div class='k'>Colour = indicator risk (green safe · light orange watch · deep orange concern · red danger · grey unavailable). "
-            "ᵉ = estimated input. * before identified exceptional items. Days on average balances where the prior year exists.</div></div>",
+            "ᵉ = estimated input. A coloured n/a means the ratio is undefined and a documented rule assigned the risk points; "
+            "a grey n/a means the indicator was not assessed and the weights were rescaled. * before identified exceptional items. "
+            "Days on average balances where the prior year exists.</div></div>",
             unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- pillars and peers
@@ -463,12 +504,19 @@ with c1:
                 f"Missing indicators drop out and the remaining weights are rescaled.</div></div>", unsafe_allow_html=True)
 with c2:
     if res["peers"]:
-        prow = "".join(f"<tr><td>{escape(p)}<div class='k'>{escape(res['peer_reasons'].get(p, ''))} · FY end "
+        prow = "".join(f"<tr><td>{escape(p)} <span class='chip'>{escape(res['peer_levels'].get(p, 'not checked'))}</span>"
+                       f"<div class='k'>{escape(res['peer_reasons'].get(p, ''))} · FY end "
                        f"{escape((res['_peer_data'][p].get('fy_end') or [''])[-1])} · {escape(res['_peer_data'][p].get('basis') or '')}</div></td>"
                        f"<td>{'n/a' if res['peer_scores'].get(p) is None else format(res['peer_scores'][p], '.0f')}</td></tr>" for p in res["peers"])
         prow += "".join(f"<tr><td>{escape(p)}<div class='k'>excluded: {escape(w)}</div></td><td>–</td></tr>" for p, w in res["ineligible_peers"])
         prow += f"<tr><td><b>Median of selected peers</b></td><td><b>{'n/a' if res['peer_median'] is None else format(res['peer_median'], '.0f')}</b></td></tr>"
         loo = ""
+        lv = list(res["peer_levels"].values())
+        n_close = sum(1 for v in lv if v.startswith("close"))
+        comp = (f"<div class='k' style='margin-top:6px'><b>Comparability:</b> {n_close} of {len(lv)} peers share the borrower's "
+                f"business activity" + (f"; {res['peer_match_note']}" if res.get("peer_match_note") else "") +
+                ("; analyst-chosen or uploaded peers were not checked for business similarity"
+                 if any("not checked" in v for v in lv) else "") + ".</div>")
         if res.get("loo"):
             unstable = [l for l in res["loo"] if not l["stable"]]
             if unstable:
@@ -481,7 +529,7 @@ with c2:
             loo = ("<div style='margin-top:8px'>Fewer than two selected peers have comparable data, so the action is an "
                    "absolute review without peer adjustment.</div>")
         st.markdown(f"<div class='panel'><h3>Selected peers</h3><table class='tbl'><thead><tr><th class='l'>Peer and why selected</th>"
-                    f"<th>CEWS {res['year']}</th></tr></thead><tbody>{prow}</tbody></table>{loo}</div>", unsafe_allow_html=True)
+                    f"<th>CEWS {res['year']}</th></tr></thead><tbody>{prow}</tbody></table>{comp}{loo}</div>", unsafe_allow_html=True)
     else:
         st.markdown("<div class='panel'><h3>Selected peers</h3>No peers selected; the action is an absolute review.</div>",
                     unsafe_allow_html=True)
@@ -492,8 +540,8 @@ with c1:
     SEV = {"high": ("High", "#B42318", "#FFFFFF"), "medium": ("Medium", "#F6A574", INK), "low": ("Low", "#FBDCC4", INK)}
     from engine import QUESTIONS
     items = "".join(f"<div class='flag'><span class='sev' style='background:{SEV[f['severity']][1]};color:{SEV[f['severity']][2]}'>"
-                    f"{SEV[f['severity']][0]}</span><div>{escape(f['text'])}<div class='k'>{escape(f['scope'])}"
-                    f"{' · ' + escape(f['peer']) if f['peer'] else ''}</div>"
+                    f"{SEV[f['severity']][0]}</span><div>{escape(f['text'])}<div class='k'><b>{escape(f['scope'])}</b>: "
+                    f"{escape(f['peer_check']['text'])}{' · ' + escape(f['peer']) if f['peer'] else ''}</div>"
                     + (f"<div class='k' style='color:{INK}'>Check: {escape(QUESTIONS[f['key']])}</div>" if f['severity'] != 'low' else "")
                     + "</div></div>" for f in res["flags"]) or "<div>No red flags this year.</div>"
     st.markdown(f"<div class='panel'><h3>Red flags ({len(res['flags'])})</h3>{items}"

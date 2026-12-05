@@ -86,6 +86,9 @@ def build_excel(res, note=None, stress_cut=0.2):
     wb = Workbook()
     s = wb.active; s.title = "Summary"
     d, cur = res["data"], res["cur"]
+    from engine import input_coverage
+    from narrative import decision_brief
+    cov, brief = input_coverage(res), decision_brief(res)
     _title(s, "Credit Early-Warning Score (CEWS) - calculation file")
     rows = [("Company", d["name"]), ("Ticker", d.get("ticker") or "n/a"), ("Industry", d.get("industry")),
             ("Fiscal year", f"{res['year']} (year ended {d['fy_end'][-1] if d.get('fy_end') else 'n/a'})"),
@@ -96,10 +99,15 @@ def build_excel(res, note=None, stress_cut=0.2):
             ("Base CEWS (unpenalised)", cur["base"]), ("Trend penalty", cur["penalty"]), ("Trend note", cur.get("penalty_note")),
             ("CEWS (numerical)", cur["score"]), ("Base band", res["band_base"]),
             ("Override", "; ".join(res["override"]) or "none"), ("Final band", res["band"]),
-            ("Data coverage", cur["coverage"]),
+            ("Indicators assessed", f"{cov['n_assessed']} / {cov['n_ind']} ({cov['n_calculated']} calculated, {cov['n_fallback']} fallback, "
+                                    f"{cov['n_not_assessed']} not assessed)"),
+            ("Weighted data coverage", cur["coverage"]),
+            ("Optional fields unavailable (no effect on score)", "; ".join(f"{k}: {cov['optional_why'][k]}" for k in cov["optional"]) or "none"),
+            ("Peer match", "; ".join(f"{p}: {v}" for p, v in res.get("peer_levels", {}).items()) or "n/a"),
             ("Peer benchmark (median of selected peers)", res["peer_median"]), ("Gap to peer median", res["gap"]),
             ("Peer position", res["position"] or "not assessed (inadequate peers)"),
             ("Proposed action", res["action"]), ("Action note", res["action_note"] or ""),
+            ("First-screen explanation", " ".join(brief["sentences"])), ("Question for the borrower (first screen)", brief["question"]["text"]),
             ("Altman estimated: action without distress pillar", (res["z_check"] or {}).get("action", "n/a")),
             ]
     for r in rows:
@@ -112,9 +120,16 @@ def build_excel(res, note=None, stress_cut=0.2):
         for e in note["evidence"]:
             s.append([e["id"], e["company"], e["period"], e["metric"], e["value"], e["unit"], (e.get("status") or "") + " " + (e.get("basis") or "")])
     s.append([]); s.append(["Red flags"]); s.cell(row=s.max_row, column=1).font = Font(bold=True)
-    _hdr(s, s.max_row + 1, ["Severity", "Flag", "Event group", "Scope", "Peer context"])
+    _hdr(s, s.max_row + 1, ["Severity", "Flag", "Event group", "Peer scope", "Peer check", "Peers selected", "Peers assessed",
+                            "Peers breaching", "Peers unavailable", "Breached by", "Peer median context"])
     for f in res["flags"]:
-        s.append([f["severity"], f["text"], f["event"], f["scope"], f["peer"]])
+        pc = f["peer_check"]
+        s.append([f["severity"], f["text"], f["event"], pc["scope"], pc["text"], pc["selected"], pc["assessed"], pc["breach"],
+                  pc["unavailable"], ", ".join(pc["breached_by"]) or "none", f["peer"]])
+    s.append([]); s.append(["Indicator assessment"]); s.cell(row=s.max_row, column=1).font = Font(bold=True)
+    _hdr(s, s.max_row + 1, ["Indicator", "State", "Value", "Risk points (0-100)", "Reason / scoring treatment"])
+    for k, v in cov["states"].items():
+        s.append([v["label"], v["state"], v["value"], v["risk"], v["why"] or ""])
     s.append([]); s.append(["Parameters"]); s.cell(row=s.max_row, column=1).font = Font(bold=True)
     for k, v in res["weights"].items():
         s.append([f"weight {k}", v])
