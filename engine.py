@@ -593,13 +593,24 @@ def score_change(cur, prev):
             "prev_year": prev["year"], "cur_year": cur["year"]}
 
 
+def _fall_to(e, target_ebit):
+    """EBIT fall (as a fraction of base EBIT) needed to reach target_ebit; None if not reachable by a fall."""
+    if e is None or e <= 0 or target_ebit is None or target_ebit >= e:
+        return None
+    return (e - target_ebit) / e
+
+
 def stress(res, cut):
-    """EBIT falls by `cut` (0-0.30) with interest fixed. Historical figures are untouched."""
-    i = res["cur"]["ind"]
+    """EBIT (before identified exceptional items) falls by `cut` (0-0.30); interest, debt, depreciation and the
+    peers are held at reported values. Recomputes the indicators EBIT feeds directly (interest coverage,
+    Debt/EBITDA, Altman X3) and an indicative CEWS with the other pillars held. Historical figures are untouched."""
+    cur = res["cur"]
+    i = cur["ind"]
     e, it, dep, debt = i["ebit_pre_exc"], i["interest"], i["depreciation"], i["debt"]
     if e is None:
         return None
-    es = e - abs(e) * cut
+    drop = abs(e) * cut
+    es = e - drop
     icr0 = (e / it) if it else None
     icr1 = (es / it) if it else None
     eb0 = (e + dep) if dep is not None else None
@@ -607,11 +618,108 @@ def stress(res, cut):
     de0 = (debt / eb0) if (debt is not None and eb0 and eb0 > 0) else None
     de1 = (debt / eb1) if (debt is not None and eb1 and eb1 > 0) else None
     crossed = []
-    for lim, label in ((3.0, "3.0× comfort level"), (1.5, "1.5× danger level"), (1.0, "1.0× (interest not covered)")):
+    for lim, label in ((3.0, "interest coverage falls below the 3.0× comfort level"),
+                       (1.5, "interest coverage falls below the 1.5× danger level"),
+                       (1.0, "interest coverage falls below 1.0× (interest no longer covered)")):
         if icr0 is not None and icr1 is not None and icr0 >= lim > icr1:
             crossed.append(label)
+    for lim, label in ((4.0, "Debt/EBITDA rises above the 4.0× warning level"),
+                       (5.0, "Debt/EBITDA rises above the 5.0× danger level")):
+        if de0 is not None and de0 <= lim and (de1 is None or de1 > lim):
+            crossed.append(label)
+    # break-even falls: how far EBIT can fall before each line is crossed
+    be = {}
+    if it:
+        for lim in (3.0, 1.5, 1.0):
+            be[f"icr_{lim}"] = _fall_to(e, lim * it) if (icr0 is not None and icr0 > lim) else None
+    if debt is not None and dep is not None:
+        for lim in (4.0, 5.0):
+            be[f"de_{lim}"] = _fall_to(e, debt / lim - dep) if (de0 is not None and de0 < lim) else None
+    # ---- indicative CEWS: re-score only what EBIT feeds directly
+    sub = dict(cur["sub"])
+    m = i["meta"]
+    if i["icr"] is not None and it:
+        sub["icr"] = scale(icr1, *CONFIG["icr"])
+    if sub.get("de") is not None or m["de"]["basis"] == "EBITDA not positive":
+        sub["de"] = scale(de1, *CONFIG["de"]) if de1 is not None else (100.0 if (eb1 is not None and eb1 <= 0) else sub.get("de"))
+    z1 = None
+    ta = (res["data"].get("total_assets") or [None])[-1]
+    if i["z"] is not None and ta:
+        z1 = i["z"] - 6.72 * drop / ta
+        if sub.get("z") is not None:
+            sub["z"] = scale(z1, *CONFIG["z"])
+    comb = combine(sub, res.get("weights"))
+    w = cur["eff_pillar_w"]
+    base1 = sum((comb["pillars"][p] or 0) * w[p] for p in w)
+    score1 = min(100.0, base1 + (cur["penalty"] or 0))
+    band1 = band(score1)
+    band_f, why = band1, []
+    events = set(res["events"])
+    if icr1 is not None and icr1 < 1.5:
+        events.add("coverage")
+    if de1 is None and eb1 is not None and eb1 <= 0:
+        events.add("coverage")
+    if band_f in ("Low", "Moderate") and len(events) >= CONFIG["override_min_events"]:
+        band_f = "High"
+        why.append(f"raised to High: {len(events)} independent high-severity events")
+    if i["book_equity"] is not None and i["book_equity"] < 0:
+        if icr1 is not None and icr1 < 1.0 and band_f != "Critical":
+            band_f = "Critical"; why.append("raised to Critical: negative net worth and coverage below 1.0×")
+        elif band_f in ("Low", "Moderate"):
+            band_f = "High"; why.append("raised to High: negative net worth")
+    action1 = res["action"]
+    if res["action"] != "Additional information required":
+        if res["peer_adequate"] and res["peer_median"] is not None:
+            gap1 = score1 - res["peer_median"]
+            pos1 = "better" if gap1 < -CONFIG["peer_gap"] else "worse" if gap1 > CONFIG["peer_gap"] else "inline"
+        else:
+            pos1 = "inline"
+        action1 = DECISION[(band_f, pos1)]
+    pil0, pil1 = cur["pillars"], comb["pillars"]
+    moves = {p: (pil0[p], pil1[p]) for p in ("distress", "debt") if pil0.get(p) is not None and pil1.get(p) is not None}
     return {"cut": cut, "ebit": e, "ebit_s": es, "interest": it, "icr": icr0, "icr_s": icr1, "de": de0, "de_s": de1,
-            "crossed": crossed}
+            "z": i["z"], "z_s": z1, "z_estimated": m["z"]["status"] == E, "crossed": crossed, "breakeven": be,
+            "score": cur["score"], "score_s": score1, "band": res["band"], "band_s": band_f, "override_s": why,
+            "action": res["action"], "action_s": action1, "pillar_moves": moves}
+
+
+def stress_text(sr):
+    """Plain-language reading of a stress result. Every number comes from `sr`."""
+    if sr is None:
+        return []
+    x = lambda v: "n/a" if v is None else f"{v:.1f}×".replace("-", "−")
+    out = []
+    c = round(sr["cut"] * 100)
+    if c == 0:
+        out.append("Move the slider to test a fall in operating earnings. At 0% the figures equal the base case.")
+    else:
+        out.append(f"A {c}% fall in EBIT takes interest coverage from {x(sr['icr'])} to {x(sr['icr_s'])}"
+                   + (f" and Debt/EBITDA from {x(sr['de'])} to {x(sr['de_s'])}." if sr["de"] is not None else "."))
+        out.append(("This crosses a review line: " + "; ".join(sr["crossed"]) + ".") if sr["crossed"]
+                   else "No review line is crossed at this level.")
+        mv = sr["pillar_moves"]
+        bits = [f"{'debt servicing' if p == 'debt' else 'distress (Altman Z″)'} {a:.0f} → {b:.0f}" for p, (a, b) in mv.items()
+                if abs(b - a) >= 0.05]
+        out.append(f"Indicative CEWS: {sr['score']:.1f} → {sr['score_s']:.1f} ({sr['band']} → {sr['band_s']})"
+                   + (f"; pillar risk {', '.join(bits)}." if bits else "; pillar scores unchanged."))
+        if sr["action_s"] != sr["action"]:
+            out.append(f"The proposed action would change from '{sr['action']}' to '{sr['action_s']}'. Peers are held "
+                       "at reported values, so this reads as a fall specific to this borrower.")
+        else:
+            out.append(f"The proposed action stays '{sr['action']}'.")
+    be = sr["breakeven"]
+    head = []
+    for k, lab in (("icr_3.0", "interest coverage reaches 3.0×"), ("icr_1.5", "interest coverage reaches 1.5×"),
+                   ("icr_1.0", "interest coverage reaches 1.0×"), ("de_4.0", "Debt/EBITDA reaches 4.0×"),
+                   ("de_5.0", "Debt/EBITDA reaches 5.0×")):
+        v = be.get(k)
+        if v is not None:
+            head.append(f"{lab} after a {v * 100:.0f}% fall")
+    if head:
+        out.append("Headroom before each line is crossed: " + "; ".join(head) + ".")
+    elif sr["icr"] is not None and sr["icr"] < 1.0:
+        out.append("Headroom: none. Interest is already not covered by operating earnings.")
+    return out
 
 
 def analyse(name, data, peers, weights=None, exclude=(), extras=True, peer_reasons=None):

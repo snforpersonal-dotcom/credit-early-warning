@@ -10,7 +10,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import analyse, stress, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
+from engine import analyse, stress, stress_text, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
 from narrative import ai_note
 from excel_export import build_excel
 from screener_reader import read_screener, ScreenerFormatError
@@ -462,15 +462,24 @@ st.markdown("<div class='panel'><h3>What if operating earnings fall?</h3><div cl
 cut = st.slider("Fall in EBIT", 0, 30, 0, 5, format="%d%%", key="stress")
 sres = stress(res, cut / 100)
 if sres:
-    crossed = ", ".join(sres["crossed"]) or "no review threshold crossed"
+    def _row(lbl, a, b, f):
+        return f"<tr><td>{lbl}</td><td>{f(a)}</td><td><b>{f(b)}</b></td></tr>"
+    zl = "Altman Z″" + (" (estimated)" if sres["z_estimated"] else "")
+    read = "".join(f"<li>{escape(t)}</li>" for t in stress_text(sres))
+    chg = sres["action_s"] != sres["action"]
     st.markdown(f"""<div class='panel'><table class='tbl'><thead><tr><th class='l'></th><th>Base</th><th>After a {cut}% fall</th></tr></thead>
-<tbody><tr><td>EBIT before identified exceptional items</td><td>{f_cr(sres['ebit'])}</td><td>{f_cr(sres['ebit_s'])}</td></tr>
-<tr><td>Interest expense (fixed)</td><td>{f_cr(sres['interest'])}</td><td>{f_cr(sres['interest'])}</td></tr>
-<tr><td>Interest coverage</td><td>{f_x(sres['icr'])}</td><td><b>{f_x(sres['icr_s'])}</b></td></tr>
-<tr><td>Debt / EBITDA</td><td>{f_x(sres['de'])}</td><td>{f_x(sres['de_s'])}</td></tr></tbody></table>
-<div style='margin-top:6px'><b>Thresholds:</b> {escape(crossed)}.</div>
-<div class='k'>A revised CEWS is not shown: lower EBIT would also change profit after tax, accruals and Altman Z″, which needs tax
-assumptions the data do not provide. The coverage impact is shown on its own.</div></div>""", unsafe_allow_html=True)
+<tbody>{_row('EBIT before identified exceptional items', sres['ebit'], sres['ebit_s'], f_cr)}
+{_row('Interest expense (fixed)', sres['interest'], sres['interest'], f_cr)}
+{_row('Interest coverage', sres['icr'], sres['icr_s'], f_x)}
+{_row('Debt / EBITDA', sres['de'], sres['de_s'], f_x)}
+{_row(zl, sres['z'], sres['z_s'], f_num)}
+<tr><td>CEWS (indicative)</td><td>{sres['score']:.1f} · {escape(sres['band'])}</td><td><b>{sres['score_s']:.1f} · {escape(sres['band_s'])}</b></td></tr>
+<tr><td>Proposed action</td><td>{escape(sres['action'])}</td><td><b style='color:{"#B91C1C" if chg else "inherit"}'>{escape(sres['action_s'])}</b></td></tr>
+</tbody></table>
+<div style='margin-top:10px'><b>What this means for the renewal</b><ul style='margin:4px 0 0 18px'>{read}</ul></div>
+<div class='k'>Indicative: EBIT changes are carried into interest coverage, Debt/EBITDA and the EBIT term of Altman Z″.
+Earnings-quality and working-capital pillars, the trend penalty and the peers are held at reported values, and tax
+effects on retained earnings are ignored, so the true effect may be somewhat larger.</div></div>""", unsafe_allow_html=True)
 else:
     st.caption("EBIT is unavailable, so the stress test cannot be run.")
 

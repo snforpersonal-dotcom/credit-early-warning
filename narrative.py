@@ -411,18 +411,46 @@ def validate(resp, res, cat):
     return ""
 
 
+class AIError(RuntimeError):
+    pass
+
+
 def _gemini_call(api_key, model, prompt):
-    """Google Gemini REST call (free tier available). Returns the model's text."""
+    """Google Gemini REST call (free tier available). Returns the model's text.
+    Tries the header form of the key, then the ?key= form, then a fallback model if the named one is not found."""
     import requests
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"}}
-    r = requests.post(url, json=body, headers={"x-goog-api-key": api_key}, timeout=45)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini HTTP {r.status_code}")
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    return "".join(x.get("text", "") for x in parts)
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096, "responseMimeType": "application/json"}}
+    last = "no response"
+    for m in dict.fromkeys([model, "gemini-flash-latest", "gemini-2.5-flash"]):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+        for how in ("header", "param"):
+            try:
+                if how == "header":
+                    r = requests.post(url, json=body, headers={"x-goog-api-key": api_key}, timeout=60)
+                else:
+                    r = requests.post(url, json=body, params={"key": api_key}, timeout=60)
+            except Exception as e:
+                last = f"network error {type(e).__name__}"
+                continue
+            if r.status_code == 200:
+                try:
+                    parts = r.json()["candidates"][0]["content"]["parts"]
+                except Exception:
+                    raise AIError(f"Gemini returned no text (model {m})")
+                return "".join(x.get("text", "") for x in parts if not x.get("thought"))
+            try:
+                msg = r.json().get("error", {}).get("message", "")
+            except Exception:
+                msg = r.text[:120]
+            msg = msg.replace(api_key, "***")[:140]
+            last = f"Gemini HTTP {r.status_code} for model {m}: {msg}"
+            if r.status_code == 429:
+                raise AIError(f"Gemini free-tier limit reached (HTTP 429)")
+            if r.status_code == 404:
+                break          # model not found: try the next model
+    raise AIError(last)
 
 
 def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="anthropic"):
@@ -447,7 +475,8 @@ def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="
             txt = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         resp = json.loads(txt[txt.find("{"): txt.rfind("}") + 1])
     except Exception as e:
-        return {**base, "source": f"Rule-based note (verified): AI call failed ({type(e).__name__})", "ai_prompt": prompt}
+        why = str(e) if isinstance(e, AIError) else type(e).__name__
+        return {**base, "source": f"Rule-based note (verified): AI call failed ({why})", "ai_prompt": prompt}
     why = validate(resp, res, cat)
     if why:
         return {**base, "source": f"Rule-based note (verified): AI response rejected - {why}", "ai_prompt": prompt,
