@@ -126,18 +126,30 @@ def auto_peers(symbol, industry, n=3):
     return reasons
 
 
-def api_key():
+def _secret(name):
     try:
-        return st.secrets.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+        v = st.secrets.get(name)
     except Exception:
-        return os.environ.get("ANTHROPIC_API_KEY")
+        v = None
+    return v or os.environ.get(name)
+
+
+def ai_config():
+    """Returns (key, model, provider). Gemini (free tier) is used if GEMINI_API_KEY is set, else Anthropic."""
+    if _secret("GEMINI_API_KEY"):
+        return _secret("GEMINI_API_KEY"), _secret("GEMINI_MODEL") or "gemini-flash-latest", "gemini"
+    if _secret("ANTHROPIC_API_KEY"):
+        return _secret("ANTHROPIC_API_KEY"), _secret("ANTHROPIC_MODEL") or "claude-haiku-5-5", "anthropic"
+    return None, None, None
 
 
 def run_analysis(target, data, peers, reasons):
     res = analyse(target, data, peers, peer_reasons=reasons)
     calls = st.session_state.get("ai_calls", 0)
-    key = api_key() if calls < MAX_AI_CALLS else None
-    note = ai_note(res, key)
+    key, model, provider = ai_config()
+    if calls >= MAX_AI_CALLS:
+        key = None
+    note = ai_note(res, key, model=model or "claude-haiku-5-5", provider=provider or "anthropic")
     if key:
         st.session_state["ai_calls"] = calls + 1
     return {"res": res, "note": note}

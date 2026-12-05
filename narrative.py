@@ -411,7 +411,21 @@ def validate(resp, res, cat):
     return ""
 
 
-def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None):
+def _gemini_call(api_key, model, prompt):
+    """Google Gemini REST call (free tier available). Returns the model's text."""
+    import requests
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {"systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 2048, "responseMimeType": "application/json"}}
+    r = requests.post(url, json=body, headers={"x-goog-api-key": api_key}, timeout=45)
+    if r.status_code != 200:
+        raise RuntimeError(f"Gemini HTTP {r.status_code}")
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    return "".join(x.get("text", "") for x in parts)
+
+
+def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None, provider="anthropic"):
     base = rule_note(res)
     cat = base["catalogue"]
     if not api_key and client is None:
@@ -422,12 +436,15 @@ def ai_note(res, api_key=None, model="claude-haiku-5-5", client=None):
                "draft_note_for_reference": base["note"]}
     prompt = json.dumps(payload, indent=1, default=str)
     try:
-        if client is None:
-            import anthropic
-            client = anthropic.Anthropic(api_key=api_key)
-        msg = client.messages.create(model=model, max_tokens=900, system=SYSTEM_PROMPT,
-                                     messages=[{"role": "user", "content": prompt}])
-        txt = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+        if provider == "gemini" and client is None:
+            txt = _gemini_call(api_key, model, prompt)
+        else:
+            if client is None:
+                import anthropic
+                client = anthropic.Anthropic(api_key=api_key)
+            msg = client.messages.create(model=model, max_tokens=900, system=SYSTEM_PROMPT,
+                                         messages=[{"role": "user", "content": prompt}])
+            txt = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
         resp = json.loads(txt[txt.find("{"): txt.rfind("}") + 1])
     except Exception as e:
         return {**base, "source": f"Rule-based note (verified): AI call failed ({type(e).__name__})", "ai_prompt": prompt}
