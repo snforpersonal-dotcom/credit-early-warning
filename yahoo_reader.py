@@ -1,39 +1,48 @@
 """
-Fetch annual statements for an NSE/BSE company from Yahoo Finance (yfinance) and map them to the engine format.
-Figures are converted from rupees to Rs crore. Fields that Yahoo does not supply are listed in out["missing"].
+Fetch annual statements for an NSE company from Yahoo Finance (yfinance) and map them to the engine format (Rs crore).
+
+Provenance per field and year: reported (a Yahoo line), derived (arithmetic on Yahoo lines), estimated (a fallback
+proxy) or unavailable (None; never replaced by 0).
+
+Yahoo definitions used to avoid double-counting:
+  * EBIT (ours)       = Pretax Income + Interest Expense, so it includes other income and unusual items.
+  * Exceptional items = 'Total Unusual Items' (gains positive), reported separately by Yahoo.
+  * All other income  = 'Other Income Expense' (Yahoo's non-operating total, which already contains unusual items).
+    The 'excluding all other income' sensitivity subtracts this line once and never adds unusual items on top.
+Basis: Yahoo does not state whether figures are consolidated or standalone; the dashboard says so.
 """
 import math
-import yfinance as yf
+from datetime import datetime, timezone, timedelta
 
+R, D, E, U = "reported", "derived", "estimated", "unavailable"
 CR = 1e7
+IST = timezone(timedelta(hours=5, minutes=30))
 
 IS = {
     "revenue": ["Total Revenue", "Operating Revenue"],
     "cogs": ["Cost Of Revenue", "Reconciled Cost Of Revenue"],
-    "sga": ["Selling General And Administration", "General And Administrative Expense", "Selling And Marketing Expense"],
-    "depreciation": ["Reconciled Depreciation", "Depreciation And Amortization In Income Statement",
-                     "Depreciation Amortization Depletion Income Statement"],
-    "ebit": ["EBIT"],
+    "sga": ["Selling General And Administration", "General And Administrative Expense"],
+    "depreciation": ["Reconciled Depreciation", "Depreciation And Amortization In Income Statement"],
     "interest": ["Interest Expense", "Interest Expense Non Operating"],
-    "pat": ["Net Income", "Net Income Common Stockholders", "Net Income From Continuing Operation Net Minority Interest"],
     "pbt": ["Pretax Income"],
+    "pat": ["Net Income", "Net Income Common Stockholders"],
+    "other_income": ["Other Income Expense"],
+    "exceptional": ["Total Unusual Items"],
+    "ebit_yahoo": ["EBIT"],
 }
 BS = {
-    "total_assets": ["Total Assets"],
-    "current_assets": ["Current Assets"],
-    "current_liabilities": ["Current Liabilities"],
-    "receivables": ["Accounts Receivable", "Receivables", "Gross Accounts Receivable"],
-    "inventory": ["Inventory"],
-    "ppe": ["Net PPE"],
-    "investments": ["Investments And Advances", "Long Term Equity Investment", "Other Investments"],
+    "total_assets": ["Total Assets"], "current_assets": ["Current Assets"], "current_liabilities": ["Current Liabilities"],
+    "receivables": ["Accounts Receivable", "Receivables"], "inventory": ["Inventory"], "ppe": ["Net PPE"],
+    "investments": ["Investments And Advances", "Long Term Equity Investment"],
     "cash": ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
-    "total_debt": ["Total Debt"],
-    "total_liabilities": ["Total Liabilities Net Minority Interest"],
-    "book_equity": ["Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest"],
-    "retained_earnings": ["Retained Earnings"],
+    "total_debt": ["Total Debt"], "total_liabilities": ["Total Liabilities Net Minority Interest"],
+    "book_equity": ["Stockholders Equity", "Common Stock Equity"], "retained_earnings": ["Retained Earnings"],
     "share_cap": ["Capital Stock", "Common Stock"],
 }
 CF = {"cfo": ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"]}
+FIELDS = ["revenue", "cogs", "sga", "depreciation", "interest", "pbt", "pat", "cfo", "other_income", "exceptional",
+          "ebit", "receivables", "inventory", "ppe", "investments", "cash", "current_assets", "current_liabilities",
+          "total_assets", "total_debt", "total_liabilities", "book_equity", "retained_earnings"]
 
 
 class YahooDataError(ValueError):
@@ -41,6 +50,8 @@ class YahooDataError(ValueError):
 
 
 def _get(df, names, col):
+    if df is None or getattr(df, "empty", True):
+        return None
     for n in names:
         if n in df.index:
             v = df.at[n, col]
@@ -49,54 +60,57 @@ def _get(df, names, col):
     return None
 
 
-def fetch_yahoo(symbol, sector=None):
-    """symbol: NSE symbol such as 'TATASTEEL' (the .NS suffix is added)."""
+def fetch_yahoo(symbol, industry=None):
+    import yfinance as yf
     tk = symbol if "." in symbol else symbol + ".NS"
     t = yf.Ticker(tk)
     inc, bal, cf = t.income_stmt, t.balance_sheet, t.cashflow
     if inc is None or inc.empty or bal is None or bal.empty:
         raise YahooDataError(f"Yahoo Finance returned no annual statements for {tk}.")
-    cols = [c for c in inc.columns if c in bal.columns and (cf is None or cf.empty or c in cf.columns)]
-    cols = sorted(cols)  # oldest first
-    out = {k: [] for k in list(IS) + list(BS) + list(CF) if k not in ("pbt", "share_cap")}
-    years, missing = [], set()
+    cols = sorted(c for c in inc.columns if c in bal.columns)
+    out = {f: [] for f in FIELDS}
+    st = {f: [] for f in FIELDS}
+    years, fy_end, fills = [], [], set()
+
+    def put(f, v, s):
+        out[f].append(None if v is None else round(v / CR, 2))
+        st[f].append(U if v is None else s)
+
     for c in cols:
-        row = {}
-        for k, names in IS.items():
-            row[k] = _get(inc, names, c)
-        for k, names in BS.items():
-            row[k] = _get(bal, names, c)
-        for k, names in CF.items():
-            row[k] = _get(cf, names, c) if cf is not None and not cf.empty else None
-        if row["revenue"] is None or row["total_assets"] is None or row["cfo"] is None or row["pat"] is None:
-            continue  # incomplete year
-        # fallbacks, each recorded so the dashboard can show them
-        if row["ebit"] is None and row["pbt"] is not None:
-            row["ebit"] = row["pbt"] + (row["interest"] or 0); missing.add("EBIT (used PBT + interest)")
-        if row["interest"] is None:
-            row["interest"] = 0.0; missing.add("interest (assumed 0)")
-        if row["depreciation"] is None:
-            row["depreciation"] = 0.0; missing.add("depreciation (assumed 0)")
-        if row["cogs"] is None:
-            row["cogs"] = row["revenue"] - (row["ebit"] or 0) - row["depreciation"]; missing.add("COGS (estimated)")
-        if row["sga"] is None:
-            row["sga"] = 0.01 * row["revenue"]; missing.add("SG&A (placeholder; SGAI neutral)")
-        if row["retained_earnings"] is None and row["book_equity"] is not None:
-            row["retained_earnings"] = row["book_equity"] - (row["share_cap"] or 0); missing.add("retained earnings (equity - share capital)")
-        if row["total_liabilities"] is None and row["book_equity"] is not None:
-            row["total_liabilities"] = row["total_assets"] - row["book_equity"]; missing.add("total liabilities (assets - equity)")
-        if row["current_assets"] is None or row["current_liabilities"] is None:
-            missing.add("current assets/liabilities (working-capital term set to 0)")
-            row["current_assets"] = row["current_assets"] or 0.0
-            row["current_liabilities"] = row["current_liabilities"] or row["current_assets"]
-        for k in ("receivables", "inventory", "ppe", "investments", "cash", "total_debt"):
-            if row[k] is None:
-                row[k] = 0.0; missing.add(f"{k.replace('_', ' ')} (assumed 0)")
-        if row["book_equity"] is None:
+        g = lambda tbl, k: _get(tbl, (IS if tbl is inc else BS if tbl is bal else CF)[k], c)
+        rev, pat, ta = g(inc, "revenue"), g(inc, "pat"), g(bal, "total_assets")
+        if rev is None or ta is None:
             continue
-        for k in out:
-            out[k].append(round(row[k] / CR, 2))
-        years.append(f"FY{c.year % 100:02d}")  # Indian FY ends in March: 2026-03-31 -> FY26
+        years.append(f"FY{c.year % 100:02d}")
+        fy_end.append(f"{c.month:02d}/{c.year}")
+        for f in ("revenue", "cogs", "sga", "depreciation", "interest", "pbt", "pat", "other_income", "exceptional"):
+            put(f, g(inc, f), R)
+        put("cfo", g(cf, "cfo"), R)
+        pbt, intr = g(inc, "pbt"), g(inc, "interest")
+        if pbt is not None and intr is not None:
+            put("ebit", pbt + intr, D)
+        else:
+            e = g(inc, "ebit_yahoo")
+            put("ebit", e, R)
+            if e is not None:
+                fills.add("EBIT taken from Yahoo's own EBIT line")
+        for f in ("current_assets", "current_liabilities", "receivables", "inventory", "ppe", "investments", "cash",
+                  "total_debt", "total_assets"):
+            put(f, g(bal, f), R)
+        be, tl, re_, cap = g(bal, "book_equity"), g(bal, "total_liabilities"), g(bal, "retained_earnings"), g(bal, "share_cap")
+        put("book_equity", be, R)
+        if tl is not None:
+            put("total_liabilities", tl, R)
+        elif be is not None:
+            put("total_liabilities", ta - be, D); fills.add("total liabilities = total assets - equity")
+        else:
+            put("total_liabilities", None, U)
+        if re_ is not None:
+            put("retained_earnings", re_, R)
+        elif be is not None and cap is not None:
+            put("retained_earnings", be - cap, E); fills.add("retained earnings estimated as equity - share capital")
+        else:
+            put("retained_earnings", None, U)
     if len(years) < 2:
         raise YahooDataError(f"Fewer than two complete years for {tk} on Yahoo Finance. Try the Screener upload.")
     info = {}
@@ -104,17 +118,28 @@ def fetch_yahoo(symbol, sector=None):
         info = t.info or {}
     except Exception:
         pass
-    mcap = info.get("marketCap")
-    out.update(years=years, sector=sector or info.get("industry") or "Unknown",
-               market_cap=round(mcap / CR, 0) if mcap else None,
-               name=info.get("longName") or symbol, yahoo_industry=info.get("industry"),
-               missing=sorted(missing), source="Yahoo Finance (yfinance), consolidated annual")
-    return out
+    mc = info.get("marketCap")
+    return {**out, "status": st, "years": years, "fy_end": fy_end,
+            "name": info.get("longName") or symbol, "ticker": symbol, "industry": industry or "Not stated",
+            "sector": industry or "Not stated", "sub_industry": info.get("industry"),
+            "market_cap": round(mc / CR, 0) if mc else None,
+            "basis": "Not stated by Yahoo (usually consolidated)", "source": "Yahoo Finance (yfinance)",
+            "retrieved_at": datetime.now(IST).strftime("%d %b %Y, %H:%M IST"), "is_financial": False,
+            "exceptional_method": "Reported by Yahoo ('Total Unusual Items')", "quarters": [],
+            "fills": sorted(fills),
+            "definitions": {
+                "other_income": "Yahoo 'Other Income Expense' (includes unusual items)",
+                "ebit": "Pretax income + interest expense",
+                "exceptional": "Yahoo 'Total Unusual Items'",
+            }}
 
 
-def market_cap_cr(symbol):
+def yahoo_info(symbol):
+    """Narrow industry label and market cap (Rs crore); (None, None) on failure."""
     try:
-        mc = yf.Ticker(symbol + ".NS").fast_info.get("marketCap")
-        return mc / CR if mc else None
+        import yfinance as yf
+        i = yf.Ticker(symbol + ".NS").info or {}
+        mc = i.get("marketCap")
+        return i.get("industry"), (mc / CR if mc else None), i.get("lastFiscalYearEnd")
     except Exception:
-        return None
+        return None, None, None
