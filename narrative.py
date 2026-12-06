@@ -824,3 +824,50 @@ def decision_brief(res):
 def decision_summary(res, rule=None):
     """Backward-compatible: the brief's sentences."""
     return decision_brief(res)["sentences"]
+
+
+# ---------------------------------------------------------------- key figures and strengths
+def key_figures(res):
+    """Five headline figures with the change from the previous year (None when not available)."""
+    i = res["cur"]["ind"]
+    p = res["prev"]["ind"] if res.get("prev") else {}
+    st = res["data"].get("status", {})
+    out = []
+    for key, lab, good_up, stat in (("revenue", "Revenue", True, "revenue"), ("ebitda_pre_exc", "EBITDA*", True, "ebit"),
+                                    ("pat", "Net profit", True, "pat"), ("cfo", "Operating cash flow", True, "cfo"),
+                                    ("debt", "Total debt", False, "total_debt")):
+        v, v0 = i.get(key), p.get(key)
+        chg = (v - v0) / abs(v0) if (v is not None and v0 not in (None, 0)) else None
+        s_ = (st.get(stat) or [None])[-1]
+        out.append({"label": lab, "value": v, "prev": v0, "chg": chg, "good_up": good_up, "status": s_})
+    return out
+
+
+def strengths(res, limit=5):
+    """Counter-signals: indicators comfortably on the safe side of the same thresholds used for the warnings."""
+    from engine import CONFIG as C
+    i, out = res["cur"]["ind"], []
+    est = i["meta"]["z"]["status"] == E
+    if i.get("icr") is not None and i["icr"] >= C["icr"][0]:
+        out.append(f"Interest coverage {i['icr']:.1f}× before exceptional items (comfort level {C['icr'][0]:.1f}×)")
+    if i.get("de") is not None and i["de"] <= C["de"][0]:
+        out.append(f"Debt/EBITDA {i['de']:.1f}× (comfortable below {C['de'][0]:.1f}×)")
+    if i.get("cfo_pat") is not None and i["cfo_pat"] >= C["cfo_pat"][0]:
+        out.append(f"Profit converted to cash: 3-year operating cash flow {i['cfo_pat']:.2f}× profit")
+    if i.get("z") is not None and i["z"] >= C["z"][0]:
+        out.append(f"Altman Z″ {i['z']:.2f} in the safe zone (above {C['z'][0]}" + (", estimated inputs)" if est else ")"))
+    if i.get("cfo_g") is not None and i["cfo_g"] >= 0.10 and (i.get("cfo") or 0) > 0:
+        out.append(f"Operating cash flow up {i['cfo_g'] * 100:.0f}% to ₹{i['cfo']:,.0f} crore")
+    if i.get("debt_g") is not None and i["debt_g"] <= -0.10:
+        out.append(f"Borrowings reduced by {abs(i['debt_g']) * 100:.0f}%")
+    if i.get("rev_g") is not None and i["rev_g"] >= 0.10:
+        out.append(f"Revenue up {i['rev_g'] * 100:.0f}%")
+    for k, lab in (("rec", "Receivable"), ("inv", "Inventory")):
+        ch, prev, now = i.get(f"{k}_days_chg"), i.get(f"{k}_days_prev"), i.get(f"{k}_days_cmp")
+        if ch is not None and ch <= -0.10 and prev is not None and now is not None and abs(prev - now) >= C["wc_min_days_change"]:
+            out.append(f"{lab} days down from {prev:.0f} to {now:.0f}")
+    if i.get("m") is not None and i["m"] <= C["m"][0]:
+        out.append(f"Beneish M {i['m']:.2f}: no sign of earnings manipulation (below {C['m'][0]})")
+    if res.get("peer_adequate") and res.get("position") == "better":
+        out.append(f"CEWS {abs(res['gap']):.0f} points below the selected peers' median")
+    return [s.replace("-", "−") if s.startswith("Beneish") else s for s in out[:limit]]

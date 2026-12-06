@@ -87,7 +87,7 @@ def build_excel(res, note=None, stress_cut=0.2):
     s = wb.active; s.title = "Summary"
     d, cur = res["data"], res["cur"]
     from engine import input_coverage
-    from narrative import decision_brief
+    from narrative import decision_brief, strengths, key_figures
     cov, brief = input_coverage(res), decision_brief(res)
     _title(s, "Credit Early-Warning Score (CEWS) - calculation file")
     rows = [("Company", d["name"]), ("Ticker", d.get("ticker") or "n/a"), ("Industry", d.get("industry")),
@@ -108,6 +108,10 @@ def build_excel(res, note=None, stress_cut=0.2):
             ("Peer position", res["position"] or "not assessed (inadequate peers)"),
             ("Proposed action", res["action"]), ("Action note", res["action_note"] or ""),
             ("First-screen explanation", " ".join(brief["sentences"])), ("Question for the borrower (first screen)", brief["question"]["text"]),
+            ("Strengths (counter-signals)", "; ".join(strengths(res)) or "none"),
+            ("Key figures (Rs crore, change vs prior year)", "; ".join(
+                f"{k['label']} {k['value']:,.0f}" + (f" ({k['chg'] * 100:+.0f}%)" if k['chg'] is not None else "")
+                for k in key_figures(res) if k["value"] is not None)),
             ("Altman estimated: action without distress pillar", (res["z_check"] or {}).get("action", "n/a")),
             ]
     for r in rows:
@@ -190,5 +194,20 @@ def build_excel(res, note=None, stress_cut=0.2):
     company_sheet(wb, d["name"], d, res["history"])
     for name in res["peers"]:
         company_sheet(wb, name, res["_peer_data"][name], res["peer_history"][name])
+    # live-formula workings: Parameters, one calculation sheet per company, Decision
+    try:
+        from excel_formulas import add_formula_sheets
+        add_formula_sheets(wb, res)
+        wb.calculation.fullCalcOnLoad = True       # Excel / Google Sheets recalculate every formula when the file opens
+        order = ["Summary", "Decision", "Parameters"] + [w.title for w in wb.worksheets if w.title.startswith("Calc")]
+        wb._sheets = [wb[t] for t in order] + [w for w in wb.worksheets if w.title not in order]
+        s.insert_rows(2)
+        s["A2"] = "How to verify"
+        s["B2"] = ("Open 'Decision', then the 'Calc' sheets: every ratio, sub-score, pillar, weight, CEWS, peer median and "
+                   "action there is a live Excel formula over the blue inputs and the 'Parameters' sheet, with the app's "
+                   "value and an OK/DIFF check beside it.")
+        s["A2"].font = Font(bold=True)
+    except Exception as e:                  # never block the download
+        s.append(["Formula sheets could not be built", f"{type(e).__name__}: {e}"])
     buf = BytesIO(); wb.save(buf)
     return buf.getvalue()

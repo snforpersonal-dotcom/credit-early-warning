@@ -11,7 +11,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from engine import analyse, stress, stress_text, input_coverage, indicator_states, CONFIG, PILLARS, PILLAR_LABEL, IND_LABEL, E, U
-from narrative import ai_note, rule_note, decision_brief
+from narrative import ai_note, rule_note, decision_brief, key_figures, strengths
 from excel_export import build_excel
 from screener_reader import read_screener, ScreenerFormatError
 
@@ -33,9 +33,15 @@ st.markdown(f"""<style>
 .bu {{ background:#fff; border:1px solid {LINE}; border-radius:10px; padding:6px 10px; min-width:72px; }}
 .bv {{ font-weight:700; font-size:16px; }}
 .arrow {{ color:{MUTE}; }}
+.kfrow {{ display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-top:8px; }}
+.kf {{ background:{PANEL}; border-radius:12px; padding:8px 12px; }}
+.kfv {{ font-size:19px; font-weight:700; color:{INK}; }}
+.kfc {{ font-size:12px; font-weight:600; }}
+@media (max-width: 700px) {{ .kfrow {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} }}
 .chip {{ display:inline-block; font-size:11px; background:#fff; border:1px solid {LINE}; border-radius:8px; padding:0 6px; color:{MUTE}; }}
 details.explain {{ margin-top:10px; background:rgba(255,255,255,.45); border-radius:10px; padding:8px 12px; }}
 details.explain summary {{ cursor:pointer; font-weight:700; color:{INK}; }}
+details.covd summary {{ cursor:pointer; font-size:12px; color:{MUTE}; }}
 @media (min-width: 900px) {{ .eqh {{ min-height:372px; box-sizing:border-box; }} }}
 .k {{ font-size:12px; color:{MUTE}; }}
 .big {{ font-size:30px; font-weight:700; line-height:1.15; }}
@@ -187,6 +193,9 @@ def run_analysis(target, data, peers, reasons, levels=None):
 h1, h2 = st.columns([1, 3])
 h1.markdown(f"<div style='font-size:24px;font-weight:700;color:{STRONG};padding-top:4px'>CEWS</div>"
             "<div style='font-size:13px;color:#8C97A6'>Credit Early-Warning System for loan renewal</div>", unsafe_allow_html=True)
+st.markdown("<div style='font-size:13.5px;color:#C9D1DB;margin:2px 0 8px'>Scores a listed borrower's credit risk from 0 to 100 "
+            "using its published financial statements, compares it with selected peers, and suggests the next step for the "
+            "loan renewal review.</div>", unsafe_allow_html=True)
 mode = h2.radio("Data source", ["Search a listed company (live)", "Upload Screener files"], horizontal=True,
                 label_visibility="collapsed")
 
@@ -332,6 +341,31 @@ st.markdown(f"<h2 style='color:#E6EAF0;margin:6px 0 0'>{escape(name)}</h2>"
 if mode.startswith("Search") and d.get("ticker") and d.get("ticker") != sym:
     st.caption(f"Showing the last analysed company ({d.get('ticker')}). Press Analyse to load {sym}.")
 
+# ---------------------------------------------------------------- key figures
+kf_cells = ""
+has_exc_flag = any(f["key"] == "exceptional" for f in res["flags"])
+for kf in key_figures(res):
+    v, ch = kf["value"], kf["chg"]
+    if ch is None:
+        arrow = "<span class='kfc' style='color:#8C97A6'>no prior year</span>"
+    elif kf["prev"] is not None and kf["prev"] < 0 <= (v or 0):
+        arrow = (f"<span class='kfc' style='color:#8C97A6'>vs {'loss' if kf['good_up'] else 'negative'} of "
+                 f"₹{abs(kf['prev']):,.0f} cr in {res['prev']['year']}</span>")
+    elif kf["label"] == "Net profit" and has_exc_flag:
+        arrow = (f"<span class='kfc' style='color:#8C97A6'>{'▲' if ch >= 0 else '▼'} {abs(ch) * 100:.0f}% vs "
+                 f"{res['prev']['year']}, driven by the exceptional gain</span>")
+    else:
+        good = (ch >= 0) == kf["good_up"]
+        arrow = (f"<span class='kfc' style='color:{'#2F7D4F' if good else '#B91C1C'}'>{'▲' if ch >= 0 else '▼'} "
+                 f"{abs(ch) * 100:.0f}% vs {res['prev']['year']}</span>")
+    lab = kf["label"] + (" (incl. exceptional gain)" if kf["label"] == "Net profit" and has_exc_flag else "")
+    val = "n/a" if v is None else f"₹{v:,.0f} cr".replace("₹-", "−₹")
+    kf_cells += (f"<div class='kf'><div class='k'>{escape(lab)}</div><div class='kfv'>{val}"
+                 f"{chip(kf['status']) if kf['status'] == E else ''}</div>{arrow}</div>")
+st.markdown(f"<div class='kfrow'>{kf_cells}</div><div class='k' style='color:#8C97A6;margin:2px 0 8px'>{res['year']} figures in "
+            "₹ crore. *EBITDA before identified exceptional items; ▲▼ green = favourable for a lender, red = unfavourable.</div>",
+            unsafe_allow_html=True)
+
 # ---------------------------------------------------------------- first screen: the decision
 bc = BAND_TXT.get(res["band"])
 score_line = f"{cur['score']:.0f}" if cur["score"] is not None else "n/a"
@@ -365,6 +399,8 @@ if cov["optional"]:
                                                                               for k in cov["optional"])) + "</div>")
 est = f"<div class='k'>{len(cov['estimated'])} inputs estimated" + (" (incl. Altman Z″ lines)" if ind["meta"]["z"]["status"] == E else "") \
     + "</div>" if cov["estimated"] else ""
+more = cov_detail + opt + est
+cov_more = f"<details class='covd'><summary>What this means</summary>{more}</details>" if more else ""
 action_note = f"<div class='k' style='color:#5A2A08;margin-top:6px'>{escape(res['action_note'])}</div>" if res["action_note"] else ""
 brief = decision_brief(res)
 summary_html = " ".join(escape(x) for x in brief["sentences"])
@@ -387,7 +423,7 @@ st.markdown(f"""<div class="decide">
   <div class="tile"><div class="k">Change</div><div class="big" style="color:{chg_c}">{chg_v}</div><div class="k">{escape(chg_k)}</div></div>
   <div class="tile"><div class="k">Peer benchmark</div><div class="big">{peer_v}</div><div class="k">{escape(peer_k)}</div></div>
   <div class="tile" style="grid-column:span 2"><div class="k">Data coverage: indicators assessed</div><div class="big">{cov_big}</div>
-    <div class="k">{escape(cov_k)}</div>{cov_detail}{opt}{est}</div>
+    <div class="k">{escape(cov_k)}</div>{cov_more}</div>
 </div></div>""", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- score: trend, build-up and change
@@ -544,7 +580,11 @@ with c1:
                     f"{escape(f['peer_check']['text'])}{' · ' + escape(f['peer']) if f['peer'] else ''}</div>"
                     + (f"<div class='k' style='color:{INK}'>Check: {escape(QUESTIONS[f['key']])}</div>" if f['severity'] != 'low' else "")
                     + "</div></div>" for f in res["flags"]) or "<div>No red flags this year.</div>"
+    sts_ = strengths(res)
+    s_items = "".join(f"<div class='flag'><span class='sev' style='background:#2F7D4F;color:#fff'>+</span><div>{escape(t)}</div></div>"
+                      for t in sts_) or "<div class='k'>No indicator is comfortably on the safe side this year.</div>"
     st.markdown(f"<div class='panel'><h3>Red flags ({len(res['flags'])})</h3>{items}"
+                f"<h3 style='margin-top:14px'>Strengths ({len(sts_)})</h3>{s_items}"
                 f"<div class='k' style='margin-top:6px'>Escalation counts independent events, not flags: "
                 f"{escape(', '.join(e.replace('_', ' ') for e in res['events']) or 'none')}.</div></div>", unsafe_allow_html=True)
 with c2:
